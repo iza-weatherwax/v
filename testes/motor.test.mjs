@@ -368,3 +368,40 @@ R-1 2.400,00  R-1 2.950,00  R-1 3.700,00`;
   assert.equal(r3.soDesonerado, true);
   assert.deepEqual(Object.keys(r3.valores), []);
 });
+
+test("leitura da tabela real do SINDUSCON-MG (texto extraído do PDF de abril/2025)", () => {
+  // Texto como o pdf.js do assistente extrai de tabela_cub_abril_2025.pdf (trechos de notas omitidos).
+  const texto = `CUB/m² Custos Unitários Básicos de Construção
+Sinduscon-MG  Data de emissão: 05/05/2025 11:31
+(NBR 12.721:2006 - CUB 2006) - Abril/2025
+Os valores abaixo referem-se aos Custos Unitários Básicos de Construção (CUB/m²), calculados de acordo com a Lei Fed. nº. 4.591, de 16/12/64 e
+com a Norma Técnica NBR 12.721:2006 da Associação Brasileira de Normas Técnicas (ABNT) e são correspondentes ao mês de Abril/2025.
+VALORES EM R$/m²
+PROJETOS - PADRÃO RESIDENCIAIS
+PADRÃO BAIXO  PADRÃO NORMAL  PADRÃO ALTO
+R-1  2.353,75  R-1  2.818,52  R-1  3.511,46
+PP-4  2.226,28  PP-4  2.683,35  R-8  2.856,04
+R-8  2.107,07  R-8  2.333,48  R-16  2.962,48
+PIS  1.617,75  R-16  2.262,73
+PROJETOS - PADRÃO COMERCIAIS CAL (Comercial Andares Livres) e CSL (Comercial Salas e Lojas)
+PADRÃO NORMAL  PADRÃO ALTO
+CAL-8  2.701,99  CAL-8  2.926,76
+CSL-8  2.292,76  CSL-8  2.523,37
+CSL-16  3.060,71  CSL-16  3.368,78
+PROJETOS - PADRÃO GALPÃO INDUSTRIAL (GI) E RESIDÊNCIA POPULAR (RP1Q)
+RP1Q  2.411,92
+GI  1.238,72
+Número Índice: Projeto-padrão R8-N (Abril/2025)
+Número índice:  347,239 (Base Fev/2007 = 100)
+Variação Global:  0,18%`;
+  const esperado = { "R1-B": 2353.75, "R1-N": 2818.52, "R1-A": 3511.46, "PP-4-B": 2226.28, "PP-4-N": 2683.35, "R8-B": 2107.07, "R8-N": 2333.48,
+    "R8-A": 2856.04, "R16-N": 2262.73, "R16-A": 2962.48, "CAL-8-N": 2701.99, "CAL-8-A": 2926.76, "CSL-8-N": 2292.76, "CSL-8-A": 2523.37,
+    "CSL-16-N": 3060.71, "CSL-16-A": 3368.78, "PIS": 1617.75, "RP1Q": 2411.92, "GI": 1238.72 };
+  for (const nome of ["tabela_cub_abril_2025.pdf", "download.pdf"]) {
+    const r = A.lerTabelaCub(texto, nome);
+    assert.equal(r.mes, "2025-04", nome);
+    assert.deepEqual({ ...r.valores }, esperado);
+    assert.deepEqual([...r.faltando], []);
+    assert.deepEqual([...r.avisos], []);
+  }
+});

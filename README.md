@@ -110,7 +110,7 @@ Vale para os processos com data do cálculo a partir de 01/01/2027 (CTM – LC n
 
 Na aba **CUB/m²**:
 
-1. Baixe a tabela do mês no site do SINDUSCON-MG (sinduscon-mg.org.br, seção CUB/m²). O arquivo costuma se chamar `tabela_cub_<mês>_<ano>.pdf` e sai no início do mês seguinte ao de referência.
+1. Baixe a tabela do mês no site do SINDUSCON-MG (sinduscon-mg.org.br, seção CUB/m²). O arquivo costuma se chamar `tabela_cub_<mês>_<ano>.pdf` e sai no início do mês seguinte ao de referência. Use a tabela comum, não a versão “desonerada”. Não há API: o site recusa downloads automáticos, por isso o arquivo é baixado no navegador.
 2. Clique em **Importar tabela do SINDUSCON-MG (PDF)…** e escolha o arquivo (pode escolher vários meses de uma vez). O assistente lê os 19 projetos-padrão sem internet, mostra o mês e os valores para conferência e só grava depois de **Conferido — gravar**.
 3. Se algum valor não for lido, digite-o na tela de conferência. Também é possível **digitar os valores de um mês** sem o PDF.
 

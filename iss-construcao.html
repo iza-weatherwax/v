@@ -586,6 +586,7 @@ function lerTabelaCub(texto, nomeArquivo = "") {
   }
   const faltando = PADROES_CUB.map(x => x.id).filter(id => !(id in valores));
   const soDesonerado = !Object.keys(valores).length && nDeson > 0;
+  if (/DESONERAD/.test(nome)) avisos.push("O nome do arquivo indica o CUB desonerado. O ISS usa a tabela comum (sem desoneração); confira o arquivo.");
   if (soDesonerado) avisos.push("O arquivo parece trazer só o CUB desonerado. O ISS usa a versão sem desoneração.");
   return { mes, origemMes, valores, faltando, avisos, soDesonerado };
 }
@@ -2926,7 +2927,7 @@ function vistaCub() {
       <button class="btn peq perigo" data-acao="cubExcluir" data-mes="${m}">Excluir</button></td></tr>`; }).join("");
   return `<div class="card"><h2>CUB/m² do SINDUSCON-MG — cálculos a partir de 01/01/2027</h2>
     <p style="margin-top:0">O ISS da construção sem documentos que comprovem o preço é calculado pelo <b>CUB/m² total do projeto-padrão, versão sem desoneração, do mês de conclusão da obra</b> (CTM, art. 32, § 8º, II). Processos concluídos guardam os valores do mês usado.</p>
-    <div class="aviso info"><b>Todo mês:</b> baixe a tabela do CUB/m² do mês no site do SINDUSCON-MG (<b>sinduscon-mg.org.br</b>, seção CUB/m²; o arquivo costuma se chamar <code>tabela_cub_&lt;mês&gt;_&lt;ano&gt;.pdf</code> e sai no início do mês seguinte) e importe o PDF aqui. O assistente lê os valores sem internet, mostra para conferência e só grava depois de confirmado. Também é possível digitar os valores.</div>
+    <div class="aviso info"><b>Todo mês:</b> baixe a tabela do CUB/m² do mês no site do SINDUSCON-MG (<b>sinduscon-mg.org.br</b>, seção CUB/m²; o arquivo costuma se chamar <code>tabela_cub_&lt;mês&gt;_&lt;ano&gt;.pdf</code> e sai no início do mês seguinte; use a tabela comum, não a “desonerada”) e importe o PDF aqui. O assistente lê os valores sem internet, mostra para conferência e só grava depois de confirmado. Também é possível digitar os valores.</div>
     <div class="acoes"><button class="btn pri" data-acao="cubImportar">Importar tabela do SINDUSCON-MG (PDF)…</button>
     <button class="btn" data-acao="cubNovoMes">+ Digitar os valores de um mês</button></div></div>
     ${cubImportados.map((x, i) => cardImportacaoCub(x, i)).join("")}
