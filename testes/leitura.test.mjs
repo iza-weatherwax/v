@@ -570,3 +570,36 @@ test("notas fiscais com folha de pagamento: continua pulado, com as notas pronta
   assert.equal(r.dados.terceiros.length, 1);
   assert.ok(r.narrativa.some(n => /indícios de folha de pagamento .* As 1 nota\(s\) fiscal\(is\) de serviço lida\(s\) já entram no Anexo II/.test(n.msg)));
 });
+
+// ======================= Regra do CTM (CUB/m²): rascunhos a partir de 01/01/2027 =======================
+const EM_2027 = { hoje: "2027-02-01" };
+
+test("CUB: projeto-padrão indicado no habite-se pela Secretaria de Planejamento", () => {
+  let r = analisarProcesso("1500-2027", [pdf("habite-se.pdf", HABITE + "\nProjeto-padrão (NBR 12721): R1-N")], EM_2027);
+  assert.equal(r.dados.padraoCub, "R1-N");
+  assert.ok(r.narrativa.some(n => /Projeto-padrão do CUB: R1-N – Residência unifamiliar – padrão normal/.test(n.msg)));
+  assert.equal(r.semaforo, "verde", r.alertas.join(" | "));
+  // R-8-A, CSL-16-N e GI (este só depois de "projeto-padrão")
+  assert.equal(analisarProcesso("1500-2027", [pdf("h.pdf", HABITE + "\nPadrão: R-8-A")], EM_2027).dados.padraoCub, "R8-A");
+  assert.equal(analisarProcesso("1500-2027", [pdf("h.pdf", HABITE + "\nEnquadramento CSL-16-N")], EM_2027).dados.padraoCub, "CSL-16-N");
+  assert.equal(analisarProcesso("1500-2027", [pdf("h.pdf", HABITE + "\nProjeto-padrão: GI")], EM_2027).dados.padraoCub, "GI");
+  // sem indicação: nada é adivinhado; um "GI" ou "PIS" solto não conta
+  r = analisarProcesso("1500-2027", [pdf("h.pdf", HABITE + "\nPIS do responsável: 123.45678.90-1")], EM_2027);
+  assert.equal(r.dados.padraoCub, undefined);
+  // dois projetos diferentes: alerta
+  r = analisarProcesso("1500-2027", [pdf("h.pdf", HABITE + "\nR1-N\nR8-N")], EM_2027);
+  assert.equal(r.dados.padraoCub, undefined);
+  assert.ok(r.alertas.some(a => /mais de um projeto-padrão do CUB \(R1-N, R8-N\)/.test(a)));
+});
+
+test("CUB: dicas de galpão e lojas; até 2026 continuam as dicas de faixa", () => {
+  const galpao = HABITE.replace("RESIDENCIAL", "DE GALPÃO");
+  let r = analisarProcesso("1500-2027", [pdf("h.pdf", galpao)], EM_2027);
+  assert.ok(r.avisos.some(a => /menciona “GALPÃO”: confira o projeto-padrão do CUB \(ex\.: GI/.test(a)), r.avisos.join(" | "));
+  assert.ok(!r.alertas.some(a => /faixa/.test(a)));
+  r = analisarProcesso("1500-2027", [pdf("h.pdf", galpao + "\nProjeto-padrão: R1-N")], EM_2027);
+  assert.ok(r.alertas.some(a => /mas o projeto-padrão indicado é R1-N/.test(a)));
+  r = analisarProcesso("1500-2026", [pdf("h.pdf", galpao)], { hoje: "2026-12-01" });
+  assert.ok(r.alertas.some(a => /A faixa ficou automática pela área/.test(a)));
+  assert.equal(r.dados.padraoCub, undefined);
+});

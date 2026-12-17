@@ -2,6 +2,8 @@
 
 Assistente para o cálculo do ISS sobre construção civil e demolição (Araguari/MG), com checklist, memória de cálculo, decisão e relatório CSV.
 
+> **A partir de 01/01/2027 o cálculo muda:** os processos com **data do cálculo** a partir de 01/01/2027 são calculados pelo **CUB/m² do SINDUSCON-MG**, conforme o Código Tributário Municipal (LC nº 203/2022). Até 31/12/2026 continua a tabela de valores por faixa (Decreto nº 77/2020). Veja [Regra do CUB/m²](#regra-do-cubm²-a-partir-de-01012027) e [CUB/m² — atualização mensal](#cubm²--atualização-mensal).
+
 ## Como usar
 
 1. Baixe o arquivo **`iss-construcao.html`** (é o único arquivo necessário, cerca de 8 MB).
@@ -32,8 +34,8 @@ Para **ordenar a lista** (por exemplo, em ordem alfabética pelo requerente), cl
 
 ## Fluxo
 
-1. **Identificação** — nº do processo (o ano do número define a linha da tabela: processo 6184/2025 → valores de 2025), requerente, CPF/CNPJ, CCI e endereço.
-2. **Obra** — construção ou demolição, área e faixa da tabela (automática pela área ou escolhida).
+1. **Identificação** — nº do processo, **data do cálculo** (define a regra: até 31/12/2026, tabela de valores; a partir de 01/01/2027, CUB/m²), requerente, CPF/CNPJ, CCI e endereço. Na regra antiga, o ano do número define a linha da tabela (processo 6184/2025 → valores de 2025).
+2. **Obra** — construção ou demolição e área. Na regra antiga, a faixa da tabela (automática pela área ou escolhida); na regra do CUB, a forma de apuração, o projeto-padrão, o CNO, a conclusão da obra e o mês do CUB.
 3. **Decadência** (opcional) — informe a data de conclusão da obra, o fundamento (art. 173, I, ou art. 150, § 4º, do CTN) e as provas da data de conclusão. Se não for possível identificar a data exata (casas antigas), marque “informar só o ano” e digite o ano da conclusão: no art. 173, I, só o ano importa; no art. 150, § 4º, o prazo é contado de 31/12 desse ano, a data mais tardia possível. O assistente calcula o prazo final para o lançamento e, se decaído, zera o ISS a pagar (o valor apurado continua registrado) e gera o **parecer de decadência**.
 4. **Mão de obra** — pergunta obrigatória (dispensada se a decadência for reconhecida): houve comprovação?
    - **Não** → cálculo somente pela área, sem deduções.
@@ -51,6 +53,7 @@ Para os casos calculados pela área, inclusive com **notas fiscais de serviço**
 1. Baixe os processos para uma pasta, **uma pasta para cada processo**. Todos os arquivos de uma mesma pasta são lidos juntos; se você escolher a pasta de um único processo, ela mesma é o processo. Pastas sem PDF/Word (só fotos, por exemplo) são ignoradas.
 2. No assistente, abra **Leitura em lote → Escolher pasta dos processos…**.
 3. O programa lê PDFs (inclusive escaneados, por OCR — veja abaixo), Word (.docx), .odt e .txt e encontra: nº do processo, requerente, CPF/CNPJ (confere os dígitos), CCI, endereço da obra, área construída e tipo de obra (construção ou demolição).
+   - **Regra do CUB (a partir de 2027):** se o habite-se ou o alvará indicar o projeto-padrão (ex.: “Projeto-padrão: R1-N”, “R-8-A”, “CSL-16-N”; PIS, RP1Q e GI só depois de “projeto-padrão”), ele é usado. Sem essa indicação, o processo fica 🟡 até o fiscal informar o enquadramento da Secretaria de Planejamento. Demolições ficam 🟡 até informar o preço do serviço ou o arbitramento.
    - **Fonte principal:** o **Alvará de Habite-se e Baixa de Construção**. Os dados dele são **comparados com o Alvará de Construção**; valores de outros documentos (certidões, requerimento etc.) só são usados se o dado não estiver nos alvarás e não geram divergência. Sem o habite-se, o processo fica 🟡 — salvo se houver Alvará de Legalização, que passa a ser a fonte principal.
    - **Conclusão da obra (fato gerador):** o Alvará de Habite-se marca o fim da obra. Vale a **data da assinatura digital** do habite-se, se houver (a do arquivo PDF ou a estampada na página, como “assinado digitalmente por … em 15/03/2026”; com várias, a mais recente); sem ela, a **data do alvará** (“Data de emissão: …”, a linha “Araguari, 15 de março de 2026” ou “Data: …”). A data vai para o campo “Conclusão da obra” do rascunho. Se tiver mais de 5 anos, a decadência fica marcada para análise e o processo fica 🟡. Sem data, fica só um aviso “para conhecimento”.
    - **Alvará de Legalização** (ex.: “Alvará de Legalização Residencial Unifamiliar”): em geral indica **construção antiga**, e o ISS provavelmente decaiu. A análise da decadência fica marcada no rascunho, **sem** data de conclusão — a data do alvará não é a do fim da obra; o fiscal informa a data (ou só o ano) e as provas. O processo fica 🟡.
@@ -87,7 +90,33 @@ Nada é enviado para a internet e nenhum processo é concluído automaticamente.
 
 A pasta `exemplos/lote-exemplo` tem 10 processos **fictícios** para experimentar (um de cada situação).
 
-## Regras de cálculo
+## Regra do CUB/m² (a partir de 01/01/2027)
+
+Vale para os processos com data do cálculo a partir de 01/01/2027 (CTM – LC nº 203/2022). Processos com data anterior continuam na regra antiga; um rascunho de 2026 aberto em 2027 mostra um aviso para atualizar a data do cálculo.
+
+| | Construção sem documentos do preço | Construção com preço comprovado | Demolição |
+|---|---|---|---|
+| Base de cálculo | área × CUB/m² − deduções (art. 32, § 8º, II) | preço dos serviços − materiais produzidos pelo prestador fora da obra, com ICMS | preço do serviço + dinheiro ou materiais do desmonte recebidos (art. 32, § 8º, V); sem preço, arbitramento pelo preço de mercado (art. 33, I) |
+| Alíquota | 5% | 5% | 5% |
+
+- **CUB/m²:** valor total do projeto-padrão (ABNT NBR 12721) informado pela Secretaria de Planejamento, versão **sem desoneração**, do **mês de conclusão da obra**. Sabido só o ano, usa-se dezembro desse ano; o mês pode ser informado à mão (ex.: o do pedido de habite-se ou de legalização, quando não há prova da data).
+- **Várias unidades:** cada uma pode ter o seu projeto-padrão.
+- **Deduções (só com documento):** empregados com carteira (eSocial vinculado ao **CNO** da obra) e notas fiscais de serviços dos subitens **7.02 e 7.05** emitidas para a obra. **Materiais não são deduzidos** do CUB (nem notas de compra em nome do proprietário).
+- **Não são aplicados** (dependem de decreto ou de lei): desconto presumido de materiais (art. 32, § 7º), CUB “sem materiais”, redutores (garagem, piscina, reforma, pré-moldados), fórmula de demolição por m², condições especiais (art. 32, §§ 10 e 11), gatilhos de padrão alto e multas novas por legalização.
+- **Decadência:** 5 anos contados do 1º dia do ano seguinte à conclusão (CTM, art. 439, I). A prova é do contribuinte: o checklist exige, para reconhecer a decadência, o cadastro imobiliário (área e ano de inclusão) ou imagem aérea/de satélite datada; contas de consumo e laudo com ART/RRT só complementam. **Prova de só parte da área:** marque “a prova abrange só parte da área” e indique a área antiga nas unidades; só ela sai da cobrança, e o restante é lançado com o mês do CUB informado.
+- A memória de cálculo, a decisão e o parecer citam o CTM. Multas, juros e correção (CTM, arts. 53 e 74) não são calculados pelo assistente.
+
+## CUB/m² — atualização mensal
+
+Na aba **CUB/m²**:
+
+1. Baixe a tabela do mês no site do SINDUSCON-MG (sinduscon-mg.org.br, seção CUB/m²). O arquivo costuma se chamar `tabela_cub_<mês>_<ano>.pdf` e sai no início do mês seguinte ao de referência.
+2. Clique em **Importar tabela do SINDUSCON-MG (PDF)…** e escolha o arquivo (pode escolher vários meses de uma vez). O assistente lê os 19 projetos-padrão sem internet, mostra o mês e os valores para conferência e só grava depois de **Conferido — gravar**.
+3. Se algum valor não for lido, digite-o na tela de conferência. Também é possível **digitar os valores de um mês** sem o PDF.
+
+Processos concluídos guardam os valores do mês usado; alterar a tabela depois não muda o cálculo deles. O backup inclui a tabela do CUB.
+
+## Regras de cálculo até 31/12/2026 (tabela de valores)
 
 | | Construção | Demolição |
 |---|---|---|
@@ -100,7 +129,7 @@ A pasta `exemplos/lote-exemplo` tem 10 processos **fictícios** para experimenta
 - Se as deduções superarem o valor do imóvel, a base de cálculo é zero.
 - Decadência: art. 173, I — prazo de 5 anos a partir de 1º de janeiro do ano seguinte à conclusão da obra; art. 150, § 4º — 5 anos a partir da conclusão. A data de referência é a do lançamento (por padrão, a data do cálculo).
 - Valores arredondados em centavos em cada etapa.
-- Valor do m², alíquotas e percentual da demolição ficam na aba **Tabela de valores**, por ano, e podem ser editados. Processos concluídos guardam os valores usados no momento da conclusão.
+- Valor do m², alíquotas e percentual da demolição ficam na aba **Tabela até 2026**, por ano, e podem ser editados. Processos concluídos guardam os valores usados no momento da conclusão.
 
 ## Relatório CSV
 
@@ -115,7 +144,7 @@ Cada processo concluído vira uma linha do relatório (separador `;`, abre diret
 node --test testes/*.test.mjs
 ```
 
-Os testes reproduzem os processos 6184/2025 (R$ 1.477,08) e 3057/2026 — demolição (R$ 1.590,46).
+Os testes reproduzem os processos 6184/2025 (R$ 1.477,08) e 3057/2026 — demolição (R$ 1.590,46) na regra antiga, e o exemplo do roteiro da regra do CUB (casa de 150 m², R1-N, outubro/2026: R$ 23.453,78; com R$ 80.000,00 em notas 7.02: R$ 19.453,78), além da leitura do texto da tabela do SINDUSCON-MG.
 
 ## Componentes de terceiros
 
@@ -125,6 +154,14 @@ Os testes reproduzem os processos 6184/2025 (R$ 1.477,08) e 3057/2026 — demoli
 Por causa desses componentes, o arquivo tem cerca de 8 MB.
 
 ## Base normativa
+
+A partir de 01/01/2027 (regra do CUB/m²):
+
+- Lei Complementar nº 203/2022 (Código Tributário Municipal – CTM): arts. 17, III, IV e V (local), 21, XVIII e § 3º (tomador substituto), 32, § 8º, II e V (CUB e demolição), 33 (arbitramento), 46 (carga mínima), 439, I (decadência), e Anexo I (alíquota de 5%).
+- Lei Complementar nº 116/2003, arts. 2º, II, e 8º-A, e subitem 7.02 da lista; STJ, REsp 1.916.376/RS (materiais).
+- CTN, arts. 144, 156, V, e 173, I.
+
+Até 31/12/2026 (tabela de valores):
 
 - Lei Complementar nº 071/2010, art. 105.
 - Decreto nº 77/2020 (Araguari) — apuração do ISS nos itens 7.02 e 7.05.

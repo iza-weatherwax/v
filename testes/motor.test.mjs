@@ -7,9 +7,10 @@ import vm from "node:vm";
 const html = readFileSync(new URL("../iss-construcao.html", import.meta.url), "utf8");
 const codigo = html.match(/<script id="motor">([\s\S]*?)<\/script>/)[1];
 const M = vm.createContext({});
-vm.runInContext(codigo + "\n;this.api={calcular,TABELA_PADRAO,extensoReais,parseNum,anoDoProcesso,categoriaPorArea,parseCSV,montarCSV,mesclarCSV,csvLinhaProcesso,cpfValido,cnpjValido,r2,calcularDecadencia,somarAnos,CSV_COLUNAS,nomeArquivoJson,processoNoAP,ordemNotas,ordemFolha};", M);
+vm.runInContext(codigo + "\n;this.api={calcular,TABELA_PADRAO,extensoReais,parseNum,anoDoProcesso,categoriaPorArea,parseCSV,montarCSV,mesclarCSV,csvLinhaProcesso,cpfValido,cnpjValido,r2,calcularDecadencia,somarAnos,CSV_COLUNAS,nomeArquivoJson,processoNoAP,ordemNotas,ordemFolha,regraDoProcesso,CUB_PADRAO,PADROES_CUB,lerTabelaCub,mesCubDe};", M);
 const A = M.api;
-const base = (x) => ({ processo: "", anoManual: "", tipoObra: "construcao", categoria: "auto", area: 0, temMaoDeObra: false,
+// Data do cálculo em 2026: regra da tabela de valores (até 31/12/2026). A regra do CUB tem testes próprios.
+const base = (x) => ({ processo: "", anoManual: "", data: "2026-06-30", tipoObra: "construcao", categoria: "auto", area: 0, temMaoDeObra: false,
   usaPropria: false, usaTerceiros: false, propria: [], terceiros: [], ...x });
 const calc = (p) => A.calcular(p, A.TABELA_PADRAO[A.anoDoProcesso(p.processo)]);
 
@@ -229,4 +230,141 @@ test("folha de pagamento em ordem de competência", () => {
   // competência mais antiga primeiro; na mesma, pelo nome (sem ligar para acento e maiúscula), folha antes da rescisão; sem competência no fim
   assert.deepEqual([...A.ordemFolha(folha)], [2, 5, 4, 3, 0, 1]);
   assert.deepEqual([...A.ordemFolha([])], []);
+});
+
+// ======================= Regra do CTM: CUB/m² (cálculos a partir de 01/01/2027) =======================
+const cubBase = (x) => base({ data: "2027-01-15", processo: "100/2027", ...x });
+const calcCub = (p, cub = A.CUB_PADRAO) => A.calcular(p, undefined, cub);
+
+test("regra pela data do cálculo: até 31/12/2026 tabela, a partir de 01/01/2027 CUB", () => {
+  assert.equal(A.regraDoProcesso({ data: "2026-12-31" }), "tabela");
+  assert.equal(A.regraDoProcesso({ data: "2027-01-01" }), "cub");
+  assert.equal(calc(base({ processo: "6184/2025", area: 99 })).regra, "tabela");
+  assert.equal(calcCub(cubBase({ area: 1 })).regra, "cub");
+});
+
+test("CUB: exemplo do roteiro — casa de 150 m², R1-N, concluída em outubro/2026", () => {
+  const p = cubBase({ area: 150, padraoCub: "R1-N", fimObra: "2026-10-20" });
+  let r = calcCub(p);
+  assert.deepEqual([...r.erros], []);
+  assert.equal(r.cubMes, "2026-10");
+  assert.equal(r.valorM2, 3127.17);
+  assert.equal(r.valorImovel, 469075.5);
+  assert.equal(r.base, 469075.5);
+  assert.equal(r.aliquota, 5);
+  assert.equal(r.iss, 23453.78);
+  // com R$ 80.000,00 em notas de serviços (7.02) emitidas para a obra
+  r = calcCub({ ...p, temMaoDeObra: true, usaTerceiros: true, terceiros: [{ valor: 80000 }, { valor: 5000, aceita: false, motivo: "x" }] });
+  assert.equal(r.base, 389075.5);
+  assert.equal(r.iss, 19453.78);
+  assert.equal(r.glosado, 5000);
+});
+
+test("CUB: mês, projeto-padrão e tabela do mês obrigatórios", () => {
+  let r = calcCub(cubBase({ area: 100, padraoCub: "R1-N" }));
+  assert.match(r.erros.join(), /Informe a conclusão da obra/);
+  r = calcCub(cubBase({ area: 100, fimObra: "2026-10-05" }));
+  assert.match(r.erros.join(), /projeto-padrão/);
+  r = calcCub(cubBase({ area: 100, padraoCub: "R1-N", fimObra: "2026-11-05" }));
+  assert.match(r.erros.join(), /Não há CUB\/m² cadastrado para 11\/2026/);
+  // mês do CUB informado pelo fiscal prevalece; só o ano da conclusão → dezembro desse ano
+  r = calcCub(cubBase({ area: 100, padraoCub: "R1-N", fimObra: "2026-11-05", cubMes: "2026-10" }));
+  assert.deepEqual([...r.erros], []);
+  assert.equal(r.cubMesAuto, false);
+  assert.equal(A.mesCubDe({ fimObraSoAno: true, fimObraAno: "2025" }), "2025-12");
+});
+
+test("CUB: unidades com projetos-padrão diferentes", () => {
+  const r = calcCub(cubBase({ fimObra: "2026-10-01", padraoCub: "R1-N", unidades: [{ rotulo: "CASA", area: 100 }, { rotulo: "LOJA", area: 50, padrao: "CSL-8-N" }] }));
+  assert.deepEqual([...r.erros], []);
+  assert.equal(r.unidades[0].valor, 312717);
+  assert.equal(r.unidades[1].valor, A.r2(50 * 2496.78));
+  assert.equal(r.valorImovel, A.r2(312717 + 50 * 2496.78));
+  assert.equal(r.padrao, "unidades");
+});
+
+test("CUB: decadência pelo art. 439, I, do CTM — toda a obra e só parte da área", () => {
+  // toda a obra: nada a pagar e o CUB do mês não é exigido
+  let r = calcCub(cubBase({ area: 100, decAnalisar: true, decFundamento: "150", fimObra: "2019-05-10" }));
+  assert.equal(r.decadencia.fundamento, "173");
+  assert.equal(r.decaido, true);
+  assert.equal(r.iss, 0);
+  assert.deepEqual([...r.erros], []);
+  // só parte da área provada antiga: só ela sai da cobrança; a restante usa o CUB do mês informado
+  const p = cubBase({ decAnalisar: true, decParcial: true, fimObra: "2015-03-01", padraoCub: "R1-N",
+    unidades: [{ rotulo: "Área antiga", area: 120, antiga: true }, { rotulo: "Área restante", area: 80 }] });
+  r = calcCub(p);
+  assert.match(r.erros.join(), /mês do CUB da área restante/);
+  r = calcCub({ ...p, cubMes: "2026-10" });
+  assert.deepEqual([...r.erros], []);
+  assert.equal(r.decaido, false);
+  assert.equal(r.decaidoParcial, true);
+  assert.equal(r.areaDecaida, 120);
+  assert.equal(r.valorImovel, A.r2(80 * 3127.17));
+  assert.equal(r.iss, A.r2(A.r2(80 * 3127.17) * 0.05));
+  const l = A.csvLinhaProcesso({ ...p, cubMes: "2026-10", id: "x", fiscal: {} }, r);
+  assert.equal(l[A.CSV_COLUNAS.indexOf("Decadência reconhecida")], "Em parte");
+  assert.equal(l[A.CSV_COLUNAS.indexOf("Área decaída (m²)")], "120,00");
+  assert.equal(l.length, A.CSV_COLUNAS.length);
+  // sem decadência, a área antiga também é lançada
+  r = calcCub({ ...p, cubMes: "2026-10", fimObra: "2024-03-01" });
+  assert.equal(r.areaDecaida, 0);
+  assert.equal(r.valorImovel, A.r2(200 * 3127.17));
+});
+
+test("CUB: construção com preço comprovado e demolição", () => {
+  let r = calcCub(cubBase({ area: 150, apuracao: "preco", precoServico: "300.000,00", materiaisPrestador: 20000 }));
+  assert.deepEqual([...r.erros], []);
+  assert.equal(r.base, 280000);
+  assert.equal(r.iss, 14000);
+  // demolição: preço + materiais do desmonte recebidos pelo prestador, 5% sobre a base integral
+  r = calcCub(cubBase({ area: 282.87, tipoObra: "demolicao" }));
+  assert.match(r.erros.join(), /preço do serviço de demolição foi comprovado/);
+  r = calcCub(cubBase({ area: 282.87, tipoObra: "demolicao", demolPreco: true, precoDemolicao: 15000, materiaisDemolicao: 3000 }));
+  assert.equal(r.base, 18000);
+  assert.equal(r.aliquota, 5);
+  assert.equal(r.iss, 900);
+  r = calcCub(cubBase({ area: 282.87, tipoObra: "demolicao", demolPreco: false, valorArbitrado: 20000 }));
+  assert.equal(r.apuracao, "arbitramento");
+  assert.equal(r.iss, 1000);
+});
+
+test("leitura da tabela do CUB do SINDUSCON-MG (texto do PDF)", () => {
+  // valores de outubro/2026; padrões em colunas (baixo / normal / alto), sem a letra no código
+  const texto = `SINDUSCON-MG
+CUSTO UNITÁRIO BÁSICO DE CONSTRUÇÃO - CUB/m² - NBR 12.721:2006
+Valores em R$/m² - OUTUBRO/2026
+PROJETOS - PADRÃO RESIDENCIAIS
+PADRÃO BAIXO  PADRÃO NORMAL  PADRÃO ALTO
+R-1 2.556,11  R-1 3.127,17  R-1 3.895,27
+PP-4 2.409,05  PP-4 2.955,26  R-8 3.148,04
+R-8 2.270,67  R-8 2.568,85  R-16 3.229,28
+PIS 1.774,77  R-16 2.499,41
+PROJETOS - PADRÃO COMERCIAIS CAL (Comercial Andares Livres) e CSL (Comercial Salas e Lojas)
+PADRÃO NORMAL  PADRÃO ALTO
+CAL-8 2.965,34  CAL-8 3.235,19
+CSL-8 2.496,78  CSL-8 2.765,23
+CSL-16 3.341,86  CSL-16 3.699,32
+PROJETOS - PADRÃO GALPÃO INDUSTRIAL (GI) E RESIDÊNCIA POPULAR (RP1Q)
+RP1Q 2.678,25
+GI 1.323,39
+Variação no mês: R-8 0,45%
+CUB/m² DESONERADO
+R-1 2.400,00  R-1 2.950,00  R-1 3.700,00`;
+  const r = A.lerTabelaCub(texto, "tabela_cub_outubro_2026.pdf");
+  assert.equal(r.mes, "2026-10");
+  assert.equal(r.origemMes, "nome do arquivo");
+  assert.deepEqual([...r.faltando], []);
+  for (const [id, v] of Object.entries(A.CUB_PADRAO["2026-10"].valores)) assert.equal(r.valores[id], v, id);
+  assert.deepEqual([...r.avisos], []);
+  // mês pelo texto e códigos com a letra do padrão
+  const r2 = A.lerTabelaCub("CUB/m² de março de 2025\nR1-N R$ 2.900,10\nR8-N 2.300,00\nGI 1.100,00", "tabela.pdf");
+  assert.equal(r2.mes, "2025-03");
+  assert.equal(r2.valores["R1-N"], 2900.1);
+  assert.equal(r2.valores["R8-N"], 2300);
+  assert.ok(r2.faltando.includes("R1-B"));
+  // só o desonerado
+  const r3 = A.lerTabelaCub("CUB DESONERADO - OUTUBRO/2026\nR-1 2.400,00 R-1 2.950,00 R-1 3.700,00", "");
+  assert.equal(r3.soDesonerado, true);
+  assert.deepEqual(Object.keys(r3.valores), []);
 });

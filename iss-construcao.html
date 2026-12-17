@@ -137,7 +137,8 @@ table.dados.lote tr.det td{border-bottom:2px solid var(--line);padding-top:0}
     <button data-nav="lista">Processos</button>
     <button data-nav="lote">Leitura em lote</button>
     <button data-nav="relatorio">Relatório CSV</button>
-    <button data-nav="tabela">Tabela de valores</button>
+    <button data-nav="cub">CUB/m²</button>
+    <button data-nav="tabela">Tabela até 2026</button>
     <button data-nav="config">Configurações</button>
   </nav>
 </header>
@@ -145,6 +146,7 @@ table.dados.lote tr.det td{border-bottom:2px solid var(--line);padding-top:0}
 <div id="impressao"></div>
 <div id="toast"></div>
 <input type="file" id="arquivoBackup" accept=".json,application/json" multiple hidden>
+<input type="file" id="arquivoCub" accept=".pdf,application/pdf" multiple hidden>
 
 <!-- ======================= MOTOR DE CÁLCULO (puro, testável) ======================= -->
 <script id="motor">
@@ -269,7 +271,8 @@ function categoriaUnidade(p, u) {
 }
 // "CASA 01: 111,94 m² × R$ 509,12 (101 m² a 250 m²) = R$ 56.990,89; ..."
 function descreverUnidades(res) {
-  return (res.unidades || []).map(u => `${u.rotulo}: ${fmtNum(u.area)} m² × ${fmtBRL(u.valorM2)} (${u.categoriaNome}) = ${fmtBRL(u.valor)}`).join("; ");
+  return (res.unidades || []).map(u => u.decaida ? `${u.rotulo}: ${fmtNum(u.area)} m² (área antiga, decaída)`
+    : `${u.rotulo}: ${fmtNum(u.area)} m² × ${fmtBRL(u.valorM2)} (${res.regra === "cub" ? u.padrao || "sem projeto-padrão" : u.categoriaNome}) = ${fmtBRL(u.valor)}`).join("; ");
 }
 // Ordem das notas fiscais pela data de emissão; na mesma data, pelo número da nota. As sem data ficam no fim,
 // na ordem em que foram lançadas (a nota nova continua embaixo enquanto é preenchida). Devolve os índices na lista.
@@ -349,10 +352,249 @@ function calcularDecadencia(p) {
 const conclusaoBR = dec => dec.soAno ? dec.fg.slice(0, 4) : dataBR(dec.fg);
 const conclusaoTexto = dec => dec.soAno ? `no ano de ${dec.fg.slice(0, 4)}, não sendo possível identificar a data exata` : `em ${dataBR(dec.fg)}`;
 
-// Cálculo do ISS. `linha` = linha da tabela do ano de referência.
-function calcular(p, linha) {
+// ======================= Regra do CTM (LC nº 203/2022): CUB/m², a partir de 01/01/2027 =======================
+// Cálculos com data a partir de 01/01/2027 seguem o Código Tributário Municipal; até 31/12/2026, continua a tabela de
+// valores por faixa (Decreto nº 77/2020). A regra é escolhida pela data do cálculo do processo.
+const INICIO_REGRA_CUB = "2027-01-01";
+const ALIQUOTA_CTM = 5; // subitens 7.02, 7.04 e 7.05 (CTM, Anexo I)
+// Projetos-padrão da ABNT NBR 12721 publicados pelo SINDUSCON-MG.
+const PADROES_CUB = [
+  { id: "R1-B", nome: "Residência unifamiliar – padrão baixo" },
+  { id: "R1-N", nome: "Residência unifamiliar – padrão normal" },
+  { id: "R1-A", nome: "Residência unifamiliar – padrão alto" },
+  { id: "RP1Q", nome: "Residência popular" },
+  { id: "PIS", nome: "Projeto de interesse social" },
+  { id: "PP-4-B", nome: "Prédio popular – padrão baixo" },
+  { id: "PP-4-N", nome: "Prédio popular – padrão normal" },
+  { id: "R8-B", nome: "Residência multifamiliar 8 pav. – padrão baixo" },
+  { id: "R8-N", nome: "Residência multifamiliar 8 pav. – padrão normal" },
+  { id: "R8-A", nome: "Residência multifamiliar 8 pav. – padrão alto" },
+  { id: "R16-N", nome: "Residência multifamiliar 16 pav. – padrão normal" },
+  { id: "R16-A", nome: "Residência multifamiliar 16 pav. – padrão alto" },
+  { id: "CAL-8-N", nome: "Comercial andares livres – padrão normal" },
+  { id: "CAL-8-A", nome: "Comercial andares livres – padrão alto" },
+  { id: "CSL-8-N", nome: "Comercial salas e lojas 8 pav. – padrão normal" },
+  { id: "CSL-8-A", nome: "Comercial salas e lojas 8 pav. – padrão alto" },
+  { id: "CSL-16-N", nome: "Comercial salas e lojas 16 pav. – padrão normal" },
+  { id: "CSL-16-A", nome: "Comercial salas e lojas 16 pav. – padrão alto" },
+  { id: "GI", nome: "Galpão industrial" }
+];
+const nomePadrao = id => { const x = PADROES_CUB.find(c => c.id === id); return x ? `${x.id} – ${x.nome}` : (id || ""); };
+// CUB/m² total, versão sem desoneração, por mês ("AAAA-MM"). Os demais meses são cadastrados na aba “CUB/m²”.
+const CUB_PADRAO = {
+  "2026-10": { origem: "Tabela do SINDUSCON-MG de outubro/2026", valores: {
+    "R1-B": 2556.11, "R1-N": 3127.17, "R1-A": 3895.27, "RP1Q": 2678.25, "PIS": 1774.77, "PP-4-B": 2409.05, "PP-4-N": 2955.26,
+    "R8-B": 2270.67, "R8-N": 2568.85, "R8-A": 3148.04, "R16-N": 2499.41, "R16-A": 3229.28, "CAL-8-N": 2965.34, "CAL-8-A": 3235.19,
+    "CSL-8-N": 2496.78, "CSL-8-A": 2765.23, "CSL-16-N": 3341.86, "CSL-16-A": 3699.32, "GI": 1323.39 } }
+};
+const MOTIVOS_GLOSA_CTM = [
+  "Nota fiscal sem o endereço da obra ou o número do CNO",
+  "Serviço fora dos subitens 7.02 e 7.05 da lista de serviços",
+  "Material de construção: não é dedutível (LC 116/2003, subitem 7.02; STJ, REsp 1.916.376/RS)",
+  "ISS da nota não recolhido nem retido pelo tomador (CTM, art. 21, § 3º)",
+  "Empregado sem vínculo com o CNO da obra no eSocial",
+  "Data incompatível com o período da obra",
+  "Documento sem credibilidade ou incompatível com a obra (CTM, art. 33)",
+  "Outro"
+];
+// Provas da data de conclusão: as que o Município consegue conferir são as principais; as demais só complementam.
+const PROVAS_DECADENCIA_CTM = [
+  { t: "Cadastro imobiliário com a área e o ano em que foi incluída", principal: true },
+  { t: "Imagem aérea ou de satélite datada", principal: true },
+  { t: "Conta de energia elétrica" },
+  { t: "Conta de água" },
+  { t: "Laudo técnico com ART ou RRT" },
+  { t: "Fotografias datadas" },
+  { t: "Declarações ou outros documentos" }
+];
+const _hojeMotor = () => { const d = new Date(); return `${d.getFullYear()}-${_pad(d.getMonth() + 1)}-${_pad(d.getDate())}`; };
+function regraDoProcesso(p) {
+  const d = _isoOk(p && p.data) ? p.data : _hojeMotor();
+  return d >= INICIO_REGRA_CUB ? "cub" : "tabela";
+}
+const provasDaRegra = p => regraDoProcesso(p) === "cub" ? PROVAS_DECADENCIA_CTM.map(x => x.t) : PROVAS_DECADENCIA;
+const motivosDaRegra = p => regraDoProcesso(p) === "cub" ? MOTIVOS_GLOSA_CTM : MOTIVOS_GLOSA;
+const temProvaPrincipal = p => (p.decProvas || []).some(t => PROVAS_DECADENCIA_CTM.some(x => x.principal && x.t === t));
+const mesBR = ym => { const m = /^(\d{4})-(\d{2})$/.exec(ym || ""); return m ? `${m[2]}/${m[1]}` : (ym || ""); };
+const mesExtenso = ym => { const m = /^(\d{4})-(\d{2})$/.exec(ym || ""); return m ? `${MESES[Number(m[2]) - 1]}/${m[1]}` : (ym || ""); };
+// Mês do CUB: o da conclusão da obra (fato gerador). Sabido só o ano, dezembro desse ano (o mês mais recente a que se
+// pode atribuir a conclusão). Com prova de só parte da área, a data informada é a da parte antiga: o mês do CUB da área
+// restante é informado pelo fiscal (em regra, o do pedido de habite-se ou de legalização).
+function mesCubAutomatico(p) {
+  if (p.decAnalisar && p.decParcial) return "";
+  if (p.fimObraSoAno) { const a = String(p.fimObraAno || "").trim(); return /^\d{4}$/.test(a) && Number(a) >= 1900 ? `${a}-12` : ""; }
+  return /^\d{4}-\d{2}-\d{2}$/.test(p.fimObra || "") ? p.fimObra.slice(0, 7) : "";
+}
+const mesCubDe = p => /^\d{4}-\d{2}$/.test(p.cubMes || "") ? p.cubMes : mesCubAutomatico(p);
+
+// Cálculo pela regra do CTM.
+// Construção: estimativa pelo CUB/m² (art. 32, § 8º, II) ou preço do serviço comprovado (contrato/NF).
+// Demolição: preço do serviço, com o que o prestador recebeu em dinheiro ou materiais (art. 32, § 8º, V), ou arbitramento
+// pelo preço de mercado (art. 33, I). Alíquota de 5%. Decadência: art. 439, I, do CTM (= art. 173, I, do CTN).
+function calcularCub(p, cub) {
+  cub = cub || {};
+  const res = { regra: "cub", erros: [], percBC: 100, aliquota: ALIQUOTA_CTM };
+  const demol = p.tipoObra === "demolicao";
+  res.demolicao = demol;
+  res.apuracao = demol ? (p.demolPreco === false ? "arbitramento" : "demolicao") : (p.apuracao === "preco" ? "preco" : "cub");
+  res.decadencia = calcularDecadencia({ ...p, decFundamento: "173" });
+  res.decadencia.ctm = true;
+  const parcial = !!(p.decAnalisar && p.decParcial) && res.apuracao === "cub";
+  res.decParcial = parcial;
+  res.decaidoParcial = parcial && res.decadencia.decaido;
+  res.decaido = res.decadencia.decaido && !parcial; // decadência de toda a obra: nada a pagar
+  res.cubMes = mesCubDe(p);
+  res.cubMesAuto = !/^\d{4}-\d{2}$/.test(p.cubMes || "");
+  res.ano = res.cubMes ? Number(res.cubMes.slice(0, 4)) : null;
+  const linhaCub = res.cubMes ? cub[res.cubMes] : null;
+  const valoresCub = linhaCub ? (linhaCub.valores || linhaCub) : null;
+  res.cubOrigem = linhaCub && linhaCub.origem || "";
+  const precisaCub = res.apuracao === "cub" && !res.decaido;
+  const valorPadrao = id => valoresCub && Number(valoresCub[id]) > 0 ? r2(valoresCub[id]) : 0;
+  const padraoDe = u => (u && u.padrao) || p.padraoCub || "";
+
+  const unidades = (p.unidades || []).map((u, indice) => ({ u, indice })).filter(x => parseNum(x.u.area) > 0);
+  let faltaPadrao = false; const semValor = new Set();
+  const conferir = id => { if (!id) faltaPadrao = true; else if (valoresCub && !valorPadrao(id)) semValor.add(id); };
+  if (unidades.length) {
+    res.unidades = unidades.map(({ u, indice }) => {
+      const area = r2(parseNum(u.area)), padrao = padraoDe(u), valorM2 = valorPadrao(padrao);
+      conferir(padrao);
+      const antiga = parcial && !!u.antiga;
+      return { indice, rotulo: (u.rotulo || "").trim() || `Unidade ${indice + 1}`, area, padrao, padraoNome: nomePadrao(padrao), valorM2,
+        valor: r2(area * valorM2), antiga, decaida: antiga && res.decaidoParcial };
+    });
+    res.area = r2(res.unidades.reduce((a, u) => a + u.area, 0));
+    res.areaDecaida = r2(res.unidades.filter(u => u.decaida).reduce((a, u) => a + u.area, 0));
+    res.valorImovel = r2(res.unidades.filter(u => !u.decaida).reduce((a, u) => a + u.valor, 0));
+    const ps = [...new Set(res.unidades.map(u => u.padrao))];
+    res.padrao = ps.length === 1 ? ps[0] : "unidades";
+    res.padraoNome = ps.length === 1 ? nomePadrao(ps[0]) : "Por unidade";
+    res.valorM2 = ps.length === 1 ? res.unidades[0].valorM2 : 0;
+  } else {
+    res.area = r2(parseNum(p.area));
+    res.areaDecaida = 0;
+    res.padrao = p.padraoCub || "";
+    res.padraoNome = nomePadrao(res.padrao);
+    res.valorM2 = valorPadrao(res.padrao);
+    if (res.apuracao === "cub") conferir(res.padrao);
+    res.valorImovel = r2(res.area * res.valorM2);
+  }
+  res.areaTributada = r2(res.area - res.areaDecaida);
+  res.categoria = res.padrao; res.categoriaNome = res.padraoNome;
+
+  let propAceita = 0, propGlosada = 0, tercAceita = 0, tercGlosada = 0;
+  res.comMaoDeObra = false;
+  if (res.apuracao === "cub") {
+    if (precisaCub) {
+      if (!res.cubMes) res.erros.push(parcial ? "Informe o mês do CUB da área restante (em regra, o do pedido de habite-se ou de legalização)."
+        : "Informe a conclusão da obra (fato gerador) ou o mês do CUB.");
+      else if (!valoresCub) res.erros.push(`Não há CUB/m² cadastrado para ${mesBR(res.cubMes)}. Cadastre o mês na aba “CUB/m²” (importando a tabela do SINDUSCON-MG ou digitando os valores).`);
+      if (faltaPadrao) res.erros.push("Informe o projeto-padrão do CUB (enquadramento informado pela Secretaria de Planejamento).");
+      if (semValor.size) res.erros.push(`O CUB/m² de ${mesBR(res.cubMes)} não tem valor para ${[...semValor].join(", ")}.`);
+      if (parcial && res.decaidoParcial && !(res.unidades || []).some(u => u.antiga))
+        res.erros.push("Decadência de parte da área: divida a obra em unidades e marque a área antiga.");
+    }
+    const comMO = p.temMaoDeObra === true;
+    const propria = comMO && p.usaPropria ? (p.propria || []) : [];
+    const terceiros = comMO && p.usaTerceiros ? (p.terceiros || []) : [];
+    for (const l of propria) { const t = totalLinhaPropria(l); if (l.aceita === false) propGlosada += t; else propAceita += t; }
+    for (const n of terceiros) { const t = r2(parseNum(n.valor)); if (n.aceita === false) tercGlosada += t; else tercAceita += t; }
+    res.comMaoDeObra = comMO;
+    res.deducoes = r2(propAceita + tercAceita);
+  } else if (res.apuracao === "preco") {
+    res.preco = r2(parseNum(p.precoServico));
+    res.materiaisPrestador = r2(parseNum(p.materiaisPrestador));
+    res.valorImovel = res.preco;
+    res.deducoes = res.materiaisPrestador;
+    if (!res.decaido && !(res.preco > 0)) res.erros.push("Informe o preço dos serviços (contrato ou notas fiscais).");
+  } else {
+    res.preco = r2(parseNum(p.precoDemolicao));
+    res.materiaisDesmonte = r2(parseNum(p.materiaisDemolicao));
+    res.valorArbitrado = r2(parseNum(p.valorArbitrado));
+    res.valorImovel = res.apuracao === "arbitramento" ? res.valorArbitrado : r2(res.preco + res.materiaisDesmonte);
+    res.deducoes = 0;
+    if (!res.decaido) {
+      if (p.demolPreco !== true && p.demolPreco !== false) res.erros.push("Informe se o preço do serviço de demolição foi comprovado.");
+      else if (!(res.valorImovel > 0)) res.erros.push(res.apuracao === "arbitramento"
+        ? "Informe o valor arbitrado pelo preço de mercado (CTM, art. 33, I)." : "Informe o preço do serviço de demolição.");
+    }
+  }
+  res.propriaAceita = r2(propAceita);
+  res.propriaGlosada = r2(propGlosada);
+  res.terceirosAceita = r2(tercAceita);
+  res.terceirosGlosada = r2(tercGlosada);
+  res.glosado = r2(propGlosada + tercGlosada);
+  res.deducoesExcedem = res.deducoes > res.valorImovel;
+  res.baseAntesReducao = r2(Math.max(0, res.valorImovel - res.deducoes));
+  res.base = res.baseAntesReducao;
+  res.issApurado = r2(res.base * res.aliquota / 100);
+  res.iss = res.decaido ? 0 : res.issApurado;
+  return res;
+}
+
+// Lê o texto da tabela mensal do CUB/m² do SINDUSCON-MG (PDF). Devolve o mês, os valores de cada projeto-padrão
+// (versão sem desoneração) e o que faltou. Os códigos aparecem como "R-1", "R1-N", "PP-4", "CAL-8"…; sem a letra do
+// padrão, os valores do mesmo projeto são atribuídos em ordem crescente (baixo < normal < alto).
+const _SLOTS_CUB = { R1: "BNA", "PP-4": "BN", R8: "BNA", R16: "NA", "CAL-8": "NA", "CSL-8": "NA", "CSL-16": "NA", PIS: "", RP1Q: "", GI: "" };
+const _idCub = (base, letra) => letra ? `${base}-${letra}` : base;
+function lerTabelaCub(texto, nomeArquivo = "") {
+  const sem = s => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase();
+  const t = sem(texto), nome = sem(nomeArquivo).replace(/[_\-.]+/g, " ");
+  const avisos = [];
+  // Mês de referência: pelo nome do arquivo do SINDUSCON-MG (tabela_cub_outubro_2026.pdf) ou pelo texto.
+  const mesesSem = MESES.map(sem);
+  const reMes = new RegExp(`\\b(${mesesSem.join("|")})\\b\\s*(?:\\/|DE|-)?\\s*((?:19|20)\\d{2})\\b`);
+  let mes = "", origemMes = "";
+  const achaMes = s => { const m = reMes.exec(s); return m ? `${m[2]}-${_pad(mesesSem.indexOf(m[1]) + 1)}` : ""; };
+  if ((mes = achaMes(nome))) origemMes = "nome do arquivo";
+  else {
+    const m = /\b(0[1-9]|1[0-2])\s*\/\s*((?:19|20)\d{2})\b/.exec(t);
+    const porExtenso = achaMes(t);
+    if (porExtenso) { mes = porExtenso; origemMes = "texto do arquivo"; }
+    else if (m) { mes = `${m[2]}-${m[1]}`; origemMes = "texto do arquivo"; }
+  }
+  // Valores: código do projeto seguido do valor em R$/m². Trechos do CUB desonerado são ignorados.
+  const reCod = /(?<![A-Z0-9])(R\s*-?\s*1(?!\d)|R\s*-?\s*8|R\s*-?\s*16|PP\s*-?\s*4|CAL\s*-?\s*8|CSL\s*-?\s*8|CSL\s*-?\s*16|PIS|R\s*P\s*1\s*Q|GI)(?:\s*-?\s*\(?([BNA])\)?(?![A-Z]))?\s*[:=]?\s*(?:R\$\s*)?(\d{1,3}(?:\.\d{3})+,\d{2}|\d{3},\d{2})(?![\d%])(?!\s*%)/g;
+  // A partir de cada menção à desoneração: "sem/não… desoneração" volta à tabela comum; as demais abrem o trecho desonerado.
+  const trechosDeson = [];
+  for (const m of t.matchAll(/DESONERA/g))
+    trechosDeson.push({ pos: m.index, deson: !/\b(?:SEM|NAO|EXCETO)\b/.test(t.slice(Math.max(0, m.index - 30), m.index)) });
+  const desonerado = pos => { let d = false; for (const x of trechosDeson) { if (x.pos > pos) break; d = x.deson; } return d; };
+  const achados = {}; let nDeson = 0;
+  for (const m of t.matchAll(reCod)) {
+    const base = m[1].replace(/[\s-]/g, "").replace(/^PP4$/, "PP-4").replace(/^CAL8$/, "CAL-8").replace(/^CSL(\d+)$/, "CSL-$1");
+    const valor = parseNum(m[3]);
+    if (!(base in _SLOTS_CUB) || valor < 100) continue;
+    if (desonerado(m.index)) { nDeson++; continue; }
+    (achados[base] ||= []).push({ letra: m[2] || "", valor });
+  }
+  const valores = {};
+  for (const [base, slots] of Object.entries(_SLOTS_CUB)) {
+    const lista = achados[base] || [];
+    if (!slots) { const vs = [...new Set(lista.map(x => x.valor))]; if (vs.length === 1) valores[base] = vs[0]; else if (vs.length > 1) avisos.push(`${base}: mais de um valor (${vs.map(v => fmtNum(v)).join(", ")}); confira.`); continue; }
+    const expl = {};
+    for (const x of lista) if (x.letra && slots.includes(x.letra)) expl[x.letra] = x.valor;
+    const usados = new Set(Object.values(expl));
+    const impl = [...new Set(lista.filter(x => !x.letra).map(x => x.valor))].filter(v => !usados.has(v)).sort((a, b) => a - b);
+    const livres = [...slots].filter(l => !(l in expl));
+    if (impl.length && impl.length === livres.length) livres.forEach((l, i) => { expl[l] = impl[i]; });
+    else if (impl.length) avisos.push(`${base}: encontrei ${impl.length} valor(es) para ${livres.length} padrão(ões); confira.`);
+    for (const [l, v] of Object.entries(expl)) valores[_idCub(base, l)] = v;
+    const ordem = [...slots].filter(l => l in expl).map(l => expl[l]);
+    if (ordem.some((v, i) => i && v <= ordem[i - 1])) avisos.push(`${base}: os valores não estão em ordem crescente de padrão (baixo < normal < alto); confira.`);
+  }
+  const faltando = PADROES_CUB.map(x => x.id).filter(id => !(id in valores));
+  const soDesonerado = !Object.keys(valores).length && nDeson > 0;
+  if (soDesonerado) avisos.push("O arquivo parece trazer só o CUB desonerado. O ISS usa a versão sem desoneração.");
+  return { mes, origemMes, valores, faltando, avisos, soDesonerado };
+}
+
+// Cálculo do ISS. `linha` = linha da tabela do ano de referência (regra até 2026); `cub` = tabela mensal do CUB/m².
+function calcular(p, linha, cub) {
+  if (regraDoProcesso(p) === "cub") return calcularCub(p, cub);
   const ano = anoReferencia(p);
-  const res = { ano, erros: [] };
+  const res = { regra: "tabela", ano, erros: [] };
   if (!ano) res.erros.push("Ano de referência não identificado (informe o número do processo com o ano, ex.: 1234/2026).");
   if (ano && !linha) res.erros.push(`Não há valores cadastrados na tabela para ${ano}.`);
   const demol = p.tipoObra === "demolicao";
@@ -484,8 +726,15 @@ const CSV_COLUNAS = [
   "Valores glosados (R$)", "Total deduções (R$)", "Base de cálculo (R$)", "BC considerada (%)", "Alíquota (%)",
   "ISS devido (R$)", "Fiscal", "Matrícula", "Concluído em", "Observações",
   "ISS apurado (R$)", "Decadência analisada", "Conclusão da obra", "Fundamento da decadência",
-  "Prazo final para lançamento", "Decadência reconhecida", "Origem", "Unidades"
+  "Prazo final para lançamento", "Decadência reconhecida", "Origem", "Unidades",
+  "Regra de cálculo", "Forma de apuração", "Projeto-padrão", "Mês do CUB", "CNO da obra", "Área decaída (m²)"
 ];
+const APURACOES = {
+  cub: "Estimativa pelo CUB/m² (CTM, art. 32, § 8º, II)",
+  preco: "Preço do serviço comprovado (contrato ou nota fiscal)",
+  demolicao: "Preço do serviço de demolição (CTM, art. 32, § 8º, V)",
+  arbitramento: "Arbitramento pelo preço de mercado (CTM, art. 33, I)"
+};
 function csvCampo(v) {
   const s = v == null ? "" : String(v);
   return /[;"\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
@@ -493,8 +742,10 @@ function csvCampo(v) {
 function csvLinhaProcesso(p, res, fiscal = p.fiscal || {}) {
   const n = x => fmtNum(x, 2).replace(/\./g, "");
   const dec = res.decadencia || { analisada: false };
+  const cub = res.regra === "cub";
   let comp = "Não (cálculo só pela área)";
-  if (p.temMaoDeObra === true) {
+  if (cub && res.apuracao !== "cub") comp = "Não se aplica (preço do serviço)";
+  else if (p.temMaoDeObra === true) {
     const t = [];
     if (p.usaPropria) t.push("própria");
     if (p.usaTerceiros) t.push("terceiros");
@@ -502,16 +753,19 @@ function csvLinhaProcesso(p, res, fiscal = p.fiscal || {}) {
   }
   return [
     p.id, p.processo, res.ano || "", dataBR(p.data), p.status === "concluido" ? "Concluído" : "Rascunho",
-    p.requerente, p.documento, p.cci, p.endereco, TIPOS_OBRA[p.tipoObra] || "", res.categoriaNome,
-    n(res.area), res.unidades && !res.valorM2 ? "" : n(res.valorM2), n(res.valorImovel), comp, n(res.propriaAceita), n(res.terceirosAceita),
+    p.requerente, p.documento, p.cci, p.endereco, TIPOS_OBRA[p.tipoObra] || "", cub ? "" : res.categoriaNome,
+    n(res.area), (res.unidades && !res.valorM2) || (cub && res.apuracao !== "cub") ? "" : n(res.valorM2), n(res.valorImovel), comp, n(res.propriaAceita), n(res.terceirosAceita),
     n(res.glosado), n(res.deducoes), n(res.base), n(res.percBC), n(res.aliquota), n(res.iss),
     fiscal.nome || "", fiscal.matricula || "",
     p.concluidoEm ? new Date(p.concluidoEm).toLocaleString("pt-BR") : "", (p.obs || "").replace(/\s+/g, " ").trim(),
     n(res.issApurado), dec.analisada ? "Sim" : "Não", dec.analisada ? conclusaoBR(dec) : "",
-    dec.analisada ? (dec.fundamento === "150" ? "Art. 150, § 4º, CTN" : "Art. 173, I, CTN") : "",
-    dec.analisada && dec.limite ? dataBR(dec.limite) : "", dec.analisada ? (dec.decaido ? "Sim" : "Não") : "",
+    dec.analisada ? (cub ? "Art. 439, I, CTM (art. 173, I, CTN)" : dec.fundamento === "150" ? "Art. 150, § 4º, CTN" : "Art. 173, I, CTN") : "",
+    dec.analisada && dec.limite ? dataBR(dec.limite) : "", dec.analisada ? (res.decaidoParcial ? "Em parte" : dec.decaido ? "Sim" : "Não") : "",
     p.leitura ? `Leitura automática (${{ verde: "simples", amarelo: "atenção", vermelho: "com nota/folha" }[p.leitura.semaforo] || ""})` : "Manual",
-    descreverUnidades(res)
+    descreverUnidades(res),
+    cub ? "CUB/m² – CTM (a partir de 2027)" : "Tabela de valores – Decreto 77/2020 (até 2026)",
+    cub ? APURACOES[res.apuracao] : "", cub && res.apuracao === "cub" ? (res.unidades && res.padrao === "unidades" ? "Por unidade" : res.padrao) : "",
+    cub && res.apuracao === "cub" ? mesBR(res.cubMes) : "", p.cno || "", cub && res.areaDecaida ? n(res.areaDecaida) : ""
   ];
 }
 function parseCSV(texto) {
@@ -990,6 +1244,19 @@ const DICAS_FAIXA = [
   { re: /\bsalas? comercia(?:l|is)\b|\blojas?\b|\bponto comercial\b/g, faixa: "salas" },
   { re: /\bandar(?:es)? livres?\b|\bpavimentos? livres?\b/g, faixa: "andares" }
 ];
+// Projeto-padrão do CUB citado nos documentos: "R1-N", "R-8-A", "CSL-16-N"…; PIS, RP1Q e GI só depois de "projeto-padrão".
+const RE_PADRAO_CUB = /(?<![a-z0-9])(r\s?-?\s?1(?!\d)|r\s?-?\s?8|r\s?-?\s?16|pp\s?-?\s?4|cal\s?-?\s?8|csl\s?-?\s?8|csl\s?-?\s?16)\s?-\s?\(?([bna])\)?(?![a-z0-9])|projeto[\s-]*padrao\s*(?:do cub)?\s*:?\s*(pis|rp1q|gi)\b/g;
+function padraoDoTexto(m) {
+  if (m[3]) return m[3].toUpperCase();
+  const base = { R1: "R1", R8: "R8", R16: "R16", PP4: "PP-4", CAL8: "CAL-8", CSL8: "CSL-8", CSL16: "CSL-16" }[m[1].replace(/[\s-]/g, "").toUpperCase()];
+  const id = base && `${base}-${m[2].toUpperCase()}`;
+  return id && PADROES_CUB.some(c => c.id === id) ? id : "";
+}
+const DICAS_PADRAO = [
+  { re: /\bgalpa?o\b|\bgalpoes\b/g, familia: "GI", exemplo: "GI – Galpão industrial" },
+  { re: /\bsalas? comercia(?:l|is)\b|\blojas?\b|\bponto comercial\b/g, familia: "CSL", exemplo: "CSL-8-N – Comercial salas e lojas" },
+  { re: /\bandar(?:es)? livres?\b|\bpavimentos? livres?\b/g, familia: "CAL", exemplo: "CAL-8-N – Comercial andares livres" }
+];
 const RE_ANTIGA = /\bregulariza(?:cao|r)\b|\b(?:construida|concluida|edificada)\s+(?:em|no ano de|ha)\s+/g;
 
 // ---------- Data do Alvará de Habite-se (conclusão da obra = fato gerador) ----------
@@ -1105,7 +1372,9 @@ function compararGuiasComIss(guias, iss, unidades = []) {
 }
 
 // arquivos: [{ nome, situacao: "lido"|"escaneado"|"imagem"|"nao_suportado"|"erro", paginas: [texto], detalhe }]
-function analisarProcesso(nomePasta, arquivos) {
+// opcoes.hoje: data do cálculo do rascunho (padrão: hoje), que define a regra (tabela até 2026; CUB/m² a partir de 2027).
+function analisarProcesso(nomePasta, arquivos, opcoes = {}) {
+  const regraCub = regraDoProcesso({ data: opcoes.hoje || _hojeIso() }) === "cub";
   const narr = [], alertas = [], avisos = [];
   const diz = (t, msg, fonte) => narr.push({ t, msg, fonte });
   const alerta = (msg, fonte) => { alertas.push(msg); diz("alerta", msg, fonte); };
@@ -1482,12 +1751,26 @@ function analisarProcesso(nomePasta, arquivos) {
 
   // Tipo de obra
   if (demolicao) {
-    diz("ok", "Tipo de obra: demolição (base de cálculo reduzida e alíquota própria).", (sinDemol[0] || areasDemol[0].fonte));
+    diz("ok", regraCub ? "Tipo de obra: demolição (base de cálculo: preço do serviço ou arbitramento; informe na seção 4)." : "Tipo de obra: demolição (base de cálculo reduzida e alíquota própria).", (sinDemol[0] || areasDemol[0].fonte));
     if (areasConstr.length || sinConstr.length) alerta("Há indícios de demolição e também de construção no mesmo documento. Usei demolição; confirme o tipo de obra.", (areasConstr[0] || {}).fonte || sinConstr[0]);
   } else diz("ok", "Tipo de obra: construção (não encontrei menção a demolição).");
 
-  // Faixa (só nos documentos de referência)
-  for (const d of DICAS_FAIXA) {
+  // Projeto-padrão do CUB (regra do CTM): só se a Secretaria de Planejamento o indicar nos documentos de referência.
+  if (regraCub && !demolicao) {
+    const achados = new Map();
+    _cada(pgsRef, RE_PADRAO_CUB, (m, pg) => { const id = padraoDoTexto(m); if (id && !achados.has(id)) achados.set(id, _fonte(pg, m.index, m.index + m[0].length)); });
+    if (achados.size === 1) { const [[id, fonte]] = [...achados]; dados.padraoCub = id; diz("ok", `Projeto-padrão do CUB: ${nomePadrao(id)}.`, fonte); }
+    else if (achados.size > 1) alerta(`Os documentos citam mais de um projeto-padrão do CUB (${[...achados.keys()].join(", ")}). Informe o enquadramento da Secretaria de Planejamento.`, [...achados.values()][0]);
+    for (const d of DICAS_PADRAO) {
+      let fonte = null, termo = "";
+      _cada(pgsRef, d.re, (m, pg) => { if (!fonte) { fonte = _fonte(pg, m.index, m.index + m[0].length); termo = pg.texto.slice(m.index, m.index + m[0].length); } });
+      if (!fonte) continue;
+      if (dados.padraoCub && !dados.padraoCub.startsWith(d.familia)) alerta(`O texto menciona “${termo}”, mas o projeto-padrão indicado é ${dados.padraoCub}. Confira o enquadramento (ex.: ${d.exemplo}).`, fonte);
+      else if (!dados.padraoCub) avisa(`O texto menciona “${termo}”: confira o projeto-padrão do CUB (ex.: ${d.exemplo}).`, fonte);
+    }
+  }
+  // Faixa (só nos documentos de referência; regra até 2026)
+  if (!regraCub) for (const d of DICAS_FAIXA) {
     let fonte = null, termo = "";
     _cada(pgsRef, d.re, (m, pg) => { if (!fonte) { fonte = _fonte(pg, m.index, m.index + m[0].length); termo = pg.texto.slice(m.index, m.index + m[0].length); } });
     if (fonte) alerta(`O texto menciona “${termo}”. A faixa ficou automática pela área; confirme se deve ser “${nomeCategoria(d.faixa)}”.`, fonte);
@@ -1562,7 +1845,13 @@ function carregar() {
     }
   } catch (e) { armazenamentoOk = false; }
   if (!db.config.tabela) db.config.tabela = structuredClone(TABELA_PADRAO);
+  completarCub(db.config);
   Object.values(db.processos).forEach(migrarProcesso);
+}
+// Tabela mensal do CUB/m²: os meses que vêm com o assistente entram se ainda não estiverem cadastrados.
+function completarCub(cfg) {
+  if (!cfg.cub || typeof cfg.cub !== "object") cfg.cub = {};
+  for (const [mes, l] of Object.entries(CUB_PADRAO)) if (!cfg.cub[mes]) cfg.cub[mes] = structuredClone(l);
 }
 // Completa processos salvos por versões anteriores.
 function migrarProcesso(p) {
@@ -1571,7 +1860,7 @@ function migrarProcesso(p) {
     p.fiscalProprio = !!f.nome && f.nome !== db.config.fiscal.nome;
     if (p.status === "concluido" && !p.fiscalCongelado && f.nome) p.fiscalCongelado = structuredClone(f);
   }
-  const padrao = { unidades: [], fimObraSoAno: false, fimObraAno: "", decAnalisar: false, decFundamento: "173", decRef: "", decProvas: [], decProvaDesc: "", parecerEditado: null };
+  const padrao = { unidades: [], fimObraSoAno: false, fimObraAno: "", decAnalisar: false, decFundamento: "173", decRef: "", decProvas: [], decProvaDesc: "", parecerEditado: null, ...CAMPOS_CUB };
   for (const k in padrao) if (p[k] === undefined) p[k] = padrao[k];
   return p;
 }
@@ -1598,8 +1887,11 @@ function toast(msg) { const t = document.getElementById("toast"); t.textContent 
 const getPath = (o, p) => p.split(".").reduce((a, k) => a == null ? undefined : a[k], o);
 function setPath(o, p, v) { const ks = p.split("."); let a = o; for (let i = 0; i < ks.length - 1; i++) a = a[ks[i]] ??= {}; a[ks[ks.length - 1]] = v; }
 
+// Campos da regra do CUB (CTM), a partir de 2027.
+const CAMPOS_CUB = { padraoCub: "", cubMes: "", cno: "", apuracao: "cub", precoServico: "", materiaisPrestador: "", materiaisDesc: "",
+  demolPreco: null, precoDemolicao: "", materiaisDemolicao: "", valorArbitrado: "", arbitramentoDesc: "", decParcial: false, cubCongelado: null };
 function novoProcesso() {
-  return {
+  return { ...structuredClone(CAMPOS_CUB),
     id: uid(), criadoEm: Date.now(), atualizadoEm: Date.now(), status: "rascunho",
     processo: "", anoManual: "", data: hoje(), requerente: "", documento: "", cci: "", endereco: "",
     tipoObra: "construcao", categoria: "auto", area: "", inicioObra: "", fimObra: "", fimObraSoAno: false, fimObraAno: "",
@@ -1614,7 +1906,13 @@ function linhaTabela(p) {
   const ano = anoReferencia(p);
   return ano ? db.config.tabela[ano] : null;
 }
-const resultado = p => calcular(p, linhaTabela(p));
+// Tabela do CUB/m²: a cadastrada; no processo concluído, a do mês usado, congelada na conclusão.
+function cubDe(p) {
+  if (p.status === "concluido" && p.cubCongelado) return { [p.cubCongelado.mes]: p.cubCongelado };
+  return db.config.cub || {};
+}
+const resultado = p => calcular(p, linhaTabela(p), cubDe(p));
+const ehCub = p => regraDoProcesso(p) === "cub";
 
 // ---------- Checklist ----------
 // Fim da obra para conferir datas: a data de conclusão ou, sabido só o ano, o ano.
@@ -1630,17 +1928,23 @@ function checklist(p, res) {
   const it = [];
   const auto = (ok, texto, bloqueia = true, detalhe = "") => it.push({ tipo: "auto", ok, texto, bloqueia, detalhe });
   const manual = (id, texto, detalhe = "") => it.push({ tipo: "manual", id, ok: !!p.checks[id], texto, detalhe });
+  const cub = res.regra === "cub";
 
   auto(!!p.processo.trim(), "Número do processo");
-  auto(!!res.ano && !res.erros.length, "Ano de referência com valores na tabela", true, res.erros.join(" "));
+  if (cub) { if (!res.decaido) auto(!res.erros.length, "Dados do cálculo completos (CUB/m², projeto-padrão, preço)", true, res.erros.join(" ")); }
+  else auto(!!res.ano && !res.erros.length, "Ano de referência com valores na tabela", true, res.erros.join(" "));
   auto(!!p.requerente.trim(), "Requerente");
   auto(!!p.documento.trim(), "CPF/CNPJ do requerente");
   if (p.documento.trim()) auto(documentoValido(p.documento), "CPF/CNPJ com dígitos verificadores válidos", false);
   auto(!!p.cci.trim(), "CCI (cadastro imobiliário)");
   auto(!!p.endereco.trim(), "Endereço da obra");
-  auto(res.area > 0, "Área construída");
+  auto(res.area > 0, res.demolicao ? "Área demolida" : "Área construída");
   if ((p.unidades || []).length) auto(p.unidades.every(u => parseNum(u.area) > 0), "Área preenchida em todas as unidades");
-  manual("area_conferida", "Área conferida com o alvará / projeto aprovado");
+  manual("area_conferida", cub && !res.demolicao ? "Área conferida com a planta aprovada" : "Área conferida com o alvará / projeto aprovado");
+  if (cub && res.apuracao === "cub" && !res.decaido) {
+    manual("padrao_conferido", "Projeto-padrão e padrão de acabamento conforme a Secretaria de Planejamento (ABNT NBR 12721)");
+    if (!res.cubMesAuto || res.decParcial) manual("cub_mes", `Mês do CUB (${mesBR(res.cubMes) || "—"}): o mais recente a que se pode atribuir a conclusão (em regra, o do pedido de habite-se ou de legalização)`);
+  }
   if (p.leitura) manual("leitura_conferida", p.leitura.alertas.length ? `Alertas da leitura automática conferidos (${p.leitura.alertas.length})` : "Dados da leitura automática conferidos com os documentos");
 
   const dec = res.decadencia;
@@ -1648,41 +1952,103 @@ function checklist(p, res) {
     auto(_isoOk(dec.fg), dec.soAno ? "Decadência — ano de conclusão da obra" : "Decadência — data de conclusão da obra");
     auto(!dec.erros.length, "Decadência — datas coerentes", true, dec.erros.join(" "));
     auto((p.decProvas || []).length > 0, "Decadência — prova da data de conclusão indicada");
+    if (cub && dec.decaido) auto(temProvaPrincipal(p), "Decadência — prova que o Município consegue conferir (cadastro imobiliário ou imagem aérea/satélite datada)", true,
+      "Contas de consumo e laudo com ART ou RRT só complementam a prova. Sem prova da data, a decadência não é reconhecida.");
+    if (cub && res.decParcial) {
+      auto((res.unidades || []).some(u => u.antiga), "Decadência de parte da área — área antiga marcada nas unidades");
+      if (!dec.decaido && !dec.erros.length) auto(false, "A parte antiga não decaiu: toda a área é lançada", false);
+    }
     manual("dec_provas", "Provas da data de conclusão da obra conferidas");
   }
-  // Com a decadência reconhecida, a comprovação de mão de obra não altera o resultado.
-  if (!res.decaido) auto(p.temMaoDeObra !== null, "Resposta sobre a comprovação de mão de obra");
+  if (cub) checklistBaseCub(p, res, auto, manual);
+  else {
+    // Com a decadência reconhecida, a comprovação de mão de obra não altera o resultado.
+    if (!res.decaido) auto(p.temMaoDeObra !== null, "Resposta sobre a comprovação de mão de obra");
 
-  if (p.temMaoDeObra === true) {
-    auto(p.usaPropria || p.usaTerceiros, "Tipo de mão de obra comprovada (própria e/ou terceiros)");
-    if (p.usaPropria) {
-      const ls = p.propria;
-      auto(ls.length > 0, "Anexo I — ao menos um lançamento de mão de obra própria");
-      auto(ls.every(l => l.competencia && totalLinhaPropria(l) > 0), "Anexo I — competência e valores preenchidos em todos os lançamentos");
-      if (p.inicioObra || fimDaObra(p)) auto(ls.every(l => dentroPeriodo(p, l.competencia)), "Anexo I — competências dentro do período da obra", false);
-      manual("folhas", "Folhas de pagamento conferidas");
-      manual("encargos", "Guias de recolhimento do INSS e FGTS conferidas");
-      manual("rescisoes", "Termos de rescisão conferidos (se houver)");
+    if (p.temMaoDeObra === true) {
+      auto(p.usaPropria || p.usaTerceiros, "Tipo de mão de obra comprovada (própria e/ou terceiros)");
+      if (p.usaPropria) {
+        const ls = p.propria;
+        auto(ls.length > 0, "Anexo I — ao menos um lançamento de mão de obra própria");
+        auto(ls.every(l => l.competencia && totalLinhaPropria(l) > 0), "Anexo I — competência e valores preenchidos em todos os lançamentos");
+        if (p.inicioObra || fimDaObra(p)) auto(ls.every(l => dentroPeriodo(p, l.competencia)), "Anexo I — competências dentro do período da obra", false);
+        manual("folhas", "Folhas de pagamento conferidas");
+        manual("encargos", "Guias de recolhimento do INSS e FGTS conferidas");
+        manual("rescisoes", "Termos de rescisão conferidos (se houver)");
+      }
+      if (p.usaTerceiros) {
+        const ns = p.terceiros;
+        auto(ns.length > 0, "Anexo II — ao menos uma nota fiscal de terceiros");
+        auto(ns.every(n => n.data && n.nf && parseNum(n.valor) > 0), "Anexo II — data, número e valor preenchidos em todas as notas");
+        auto(ns.every(n => n.aceita === false || (n.codMob || "").trim()), "Anexo II — código mobiliário do prestador nas notas aceitas", false,
+          "Sem cadastro mobiliário em Araguari, a dedução pode ser glosada (art. 10).");
+        if (p.inicioObra || fimDaObra(p)) auto(ns.every(n => dentroPeriodo(p, n.data)), "Anexo II — datas das notas dentro do período da obra", false);
+        if (ns.some(n => n.lida)) manual("nf_lidas", "Notas lidas automaticamente conferidas com os documentos (data, número, prestador e valor)");
+        manual("nf_requisitos", "Notas com emitente, destinatário e endereço da obra (art. 9º, X)");
+        manual("nf_iss", "Serviços tributados pelo ISS em Araguari (art. 10)");
+      }
+      const linhas = [...(p.usaPropria ? p.propria : []), ...(p.usaTerceiros ? p.terceiros : [])];
+      if (linhas.some(l => l.aceita === false)) auto(linhas.every(l => l.aceita !== false || l.motivo), "Motivo informado para todos os valores glosados");
+      if (res.deducoesExcedem) auto(false, "Deduções superam o valor do imóvel — base de cálculo zerada", false);
     }
-    if (p.usaTerceiros) {
-      const ns = p.terceiros;
-      auto(ns.length > 0, "Anexo II — ao menos uma nota fiscal de terceiros");
-      auto(ns.every(n => n.data && n.nf && parseNum(n.valor) > 0), "Anexo II — data, número e valor preenchidos em todas as notas");
-      auto(ns.every(n => n.aceita === false || (n.codMob || "").trim()), "Anexo II — código mobiliário do prestador nas notas aceitas", false,
-        "Sem cadastro mobiliário em Araguari, a dedução pode ser glosada (art. 10).");
-      if (p.inicioObra || fimDaObra(p)) auto(ns.every(n => dentroPeriodo(p, n.data)), "Anexo II — datas das notas dentro do período da obra", false);
-      if (ns.some(n => n.lida)) manual("nf_lidas", "Notas lidas automaticamente conferidas com os documentos (data, número, prestador e valor)");
-      manual("nf_requisitos", "Notas com emitente, destinatário e endereço da obra (art. 9º, X)");
-      manual("nf_iss", "Serviços tributados pelo ISS em Araguari (art. 10)");
-    }
-    const linhas = [...(p.usaPropria ? p.propria : []), ...(p.usaTerceiros ? p.terceiros : [])];
-    if (linhas.some(l => l.aceita === false)) auto(linhas.every(l => l.aceita !== false || l.motivo), "Motivo informado para todos os valores glosados");
-    if (res.deducoesExcedem) auto(false, "Deduções superam o valor do imóvel — base de cálculo zerada", false);
+    if (p.status !== "concluido" && hoje() >= INICIO_REGRA_CUB)
+      auto(false, "Data do cálculo anterior a 01/01/2027: calculado pela regra antiga (tabela de valores)", false,
+        "Para calcular pelo CUB/m² (CTM), altere a data do cálculo (seção 1).");
   }
   const f = fiscalDe(p);
   auto(!!(f.nome || "").trim() && !!(f.matricula || "").trim(), "Nome e matrícula do fiscal para assinatura", true,
     p.fiscalProprio ? "" : "Preencha o auditor fixo na seção 5 ou em Configurações.");
   return it;
+}
+// Base de cálculo pela regra do CTM: deduções do CUB, preço comprovado ou demolição.
+function checklistBaseCub(p, res, auto, manual) {
+  if (res.apuracao === "preco") {
+    if (!res.decaido) auto(res.preco > 0, "Preço dos serviços (contrato ou notas fiscais)");
+    manual("preco_docs", "Contrato e notas fiscais com o preço dos serviços conferidos");
+    if (res.materiaisPrestador > 0) {
+      auto(!!(p.materiaisDesc || "").trim(), "Identificação dos materiais deduzidos (notas fiscais com ICMS)");
+      manual("materiais_icms", "Materiais produzidos pelo próprio prestador fora do local da obra e vendidos por ele com destaque de ICMS (STJ, REsp 1.916.376/RS)");
+    }
+    return;
+  }
+  if (res.demolicao) {
+    if (res.decaido) return;
+    auto(p.demolPreco === true || p.demolPreco === false, "Preço do serviço de demolição comprovado ou arbitrado");
+    if (p.demolPreco === true) manual("demol_docs", "Contrato e nota fiscal da demolição conferidos, inclusive o que o prestador recebeu em dinheiro ou em materiais do desmonte");
+    if (p.demolPreco === false) {
+      auto(!!(p.arbitramentoDesc || "").trim(), "Fundamentação do arbitramento (preço de mercado corrente em Araguari)");
+      manual("arbitramento", "Preço de mercado do serviço conferido (CTM, art. 33, I)");
+    }
+    return;
+  }
+  if (!res.decaido) auto(p.temMaoDeObra !== null, "Resposta sobre a comprovação de deduções");
+  if (p.temMaoDeObra !== true) return;
+  auto(p.usaPropria || p.usaTerceiros, "Tipo de dedução comprovada (empregados e/ou notas fiscais)");
+  if (p.usaPropria) {
+    const ls = p.propria;
+    auto(ls.length > 0, "Anexo I — ao menos um lançamento de empregado com carteira");
+    auto(ls.every(l => l.competencia && totalLinhaPropria(l) > 0), "Anexo I — competência e valores preenchidos em todos os lançamentos");
+    auto(!!(p.cno || "").trim(), "CNO da obra (para conferir os empregados no eSocial)");
+    if (p.inicioObra || fimDaObra(p)) auto(ls.every(l => dentroPeriodo(p, l.competencia)), "Anexo I — competências dentro do período da obra", false);
+    manual("esocial_cno", "Empregados com carteira registrados no eSocial vinculado ao CNO da obra");
+    manual("encargos", "Guias de recolhimento do INSS e FGTS conferidas");
+    manual("rescisoes", "Termos de rescisão conferidos (se houver)");
+  }
+  if (p.usaTerceiros) {
+    const ns = p.terceiros;
+    auto(ns.length > 0, "Anexo II — ao menos uma nota fiscal de serviço");
+    auto(ns.every(n => n.data && n.nf && parseNum(n.valor) > 0), "Anexo II — data, número e valor preenchidos em todas as notas");
+    auto(ns.every(n => n.aceita === false || (n.codMob || "").trim()), "Anexo II — código mobiliário do prestador nas notas aceitas", false,
+      "Sem cadastro em Araguari, confira se o ISS da nota foi recolhido a Araguari (local da obra) ou retido pelo tomador (CTM, art. 21, § 3º).");
+    if (p.inicioObra || fimDaObra(p)) auto(ns.every(n => dentroPeriodo(p, n.data)), "Anexo II — datas das notas dentro do período da obra", false);
+    if (ns.some(n => n.lida)) manual("nf_lidas", "Notas lidas automaticamente conferidas com os documentos (data, número, prestador e valor)");
+    manual("nf_subitem", "Notas de serviços dos subitens 7.02 ou 7.05, emitidas com o endereço da obra ou o número do CNO");
+    manual("nf_iss_recolhido", "ISS das notas recolhido ou retido pelo tomador (se não, continua devido por ele — CTM, art. 21, § 3º)");
+    manual("nf_sem_material", "Nenhuma nota de compra de material deduzida (materiais não reduzem a base do CUB)");
+  }
+  const linhas = [...(p.usaPropria ? p.propria : []), ...(p.usaTerceiros ? p.terceiros : [])];
+  if (linhas.some(l => l.aceita === false)) auto(linhas.every(l => l.aceita !== false || l.motivo), "Motivo informado para todos os valores glosados");
+  if (res.deducoesExcedem) auto(false, "Deduções superam o valor da obra pelo CUB — base de cálculo zerada", false);
 }
 
 // ---------- Navegação ----------
@@ -1698,6 +2064,7 @@ function render() {
       <button class="btn peq pri" data-acao="jsonPermitir">Permitir gravação</button></div>` : "");
   if (vista === "editor" && proc()) app.innerHTML = avisoArm + vistaEditor(proc());
   else if (vista === "tabela") app.innerHTML = avisoArm + vistaTabela();
+  else if (vista === "cub") app.innerHTML = avisoArm + vistaCub();
   else if (vista === "config") app.innerHTML = avisoArm + vistaConfig();
   else if (vista === "lote") app.innerHTML = avisoArm + vistaLote();
   else if (vista === "relatorio") { app.innerHTML = avisoArm + vistaRelatorio(); atualizarStatusCSV(); }
@@ -1717,7 +2084,7 @@ function linhaProcesso(p, arquivado) {
   return `<tr class="${selecionados.has(p.id) ? "sel" : ""}"><td><input type="checkbox" data-sel="${p.id}" ${selecionados.has(p.id) ? "checked" : ""} aria-label="Selecionar"></td>
     <td><b>${esc(p.processo || "(sem número)")}</b></td><td>${esc(p.requerente)}</td>
     <td>${esc(TIPOS_OBRA[p.tipoObra])}</td><td class="num">${fmtNum(r.area)} m²</td><td class="num">${fmtBRL(r.iss)}</td>
-    <td><span class="selo ${p.status}">${p.status === "concluido" ? "Concluído" : "Rascunho"}</span>${r.decaido ? ` <span class="selo decaido">Decaído</span>` : ""}${p.leitura && p.leitura.guias && p.leitura.guias.length ? " " + seloGuia(p.leitura.guias) : ""}</td>
+    <td><span class="selo ${p.status}">${p.status === "concluido" ? "Concluído" : "Rascunho"}</span>${r.decaido ? ` <span class="selo decaido">Decaído</span>` : r.decaidoParcial ? ` <span class="selo decaido">Decaído em parte</span>` : ""}${p.leitura && p.leitura.guias && p.leitura.guias.length ? " " + seloGuia(p.leitura.guias) : ""}</td>
     <td class="muted">${new Date(arquivado ? p.arquivadoEm : p.atualizadoEm).toLocaleDateString("pt-BR")}</td>
     <td class="acoes">${acoesLinha}</td></tr>`;
 }
@@ -1729,7 +2096,7 @@ const COLUNAS_ORDEM = {
   obra: { titulo: "Obra", valor: p => TIPOS_OBRA[p.tipoObra] || "" },
   area: { titulo: "Área", valor: (p, r) => r.area, num: true },
   iss: { titulo: "ISS", valor: (p, r) => r.iss, num: true },
-  situacao: { titulo: "Situação", valor: (p, r) => (p.status === "concluido" ? "Concluído" : "Rascunho") + (r.decaido ? " decaído" : "") },
+  situacao: { titulo: "Situação", valor: (p, r) => (p.status === "concluido" ? "Concluído" : "Rascunho") + (r.decaido ? " decaído" : r.decaidoParcial ? " decaído em parte" : "") },
   data: { titulo: "Data", valor: (p, r, arq) => arq ? p.arquivadoEm : p.atualizadoEm, num: true, decrescente: true }
 };
 const _colator = new Intl.Collator("pt-BR", { sensitivity: "base", numeric: true });
@@ -1807,70 +2174,40 @@ function campo(rotulo, path, p, { req = false, tipo = "text", num = false, ph = 
 function vistaEditor(p) {
   const res = resultado(p);
   const bloqueado = p.status === "concluido";
+  const cub = res.regra === "cub";
   const anoAuto = anoDoProcesso(p.processo);
   const anos = Object.keys(db.config.tabela).sort();
+  const avisoRegra = cub
+    ? `<div class="aviso info" style="margin-bottom:0">Regra de cálculo: <b>CUB/m² do SINDUSCON-MG — Código Tributário Municipal (LC nº 203/2022)</b>, aplicada aos cálculos a partir de 01/01/2027 (pela data do cálculo).</div>`
+    : hoje() >= INICIO_REGRA_CUB && !bloqueado ? `<div class="aviso warn" style="margin-bottom:0">Data do cálculo anterior a 01/01/2027: este processo está sendo calculado pela <b>regra antiga</b> (tabela de valores por faixa). Para calcular pelo CUB/m², altere a data do cálculo.</div>` : "";
   const secProc = `<div class="card"><h2>1. Identificação do processo</h2><div class="grade">
       ${campo("Nº do processo", "processo", p, { req: true, ph: "ex.: 3057/2026" })}
-      <label class="campo"><span>Ano de referência da tabela</span>
+      ${cub ? "" : `<label class="campo"><span>Ano de referência da tabela</span>
         <select data-f="anoManual"><option value="">Automático pelo processo${anoAuto ? ` (${anoAuto})` : ""}</option>
-        ${anos.map(a => `<option value="${a}" ${String(p.anoManual) === a ? "selected" : ""}>${a}</option>`).join("")}</select></label>
+        ${anos.map(a => `<option value="${a}" ${String(p.anoManual) === a ? "selected" : ""}>${a}</option>`).join("")}</select></label>`}
       ${campo("Data do cálculo", "data", p, { tipo: "date" })}
     </div><div class="grade" style="margin-top:12px">
       ${campo("Requerente", "requerente", p, { req: true })}
       ${campo("CPF/CNPJ", "documento", p, { req: true })}
       ${campo("CCI", "cci", p, { req: true })}
-    </div><div style="margin-top:12px">${campo("Endereço da obra", "endereco", p, { req: true })}</div></div>`;
+    </div><div style="margin-top:12px">${campo("Endereço da obra", "endereco", p, { req: true })}</div>${avisoRegra ? `<div style="margin-top:12px">${avisoRegra}</div>` : ""}</div>`;
 
-  const catOpts = [`<option value="auto" ${p.categoria === "auto" ? "selected" : ""}>Automática pela área (até 100 / 101 a 250 / acima de 250 m²)</option>`]
-    .concat(CATEGORIAS.map(c => `<option value="${c.id}" ${p.categoria === c.id ? "selected" : ""}>${c.nome}</option>`)).join("");
-  const secObra = `<div class="card"><h2>2. Dados da obra</h2><div class="grade">
-      <label class="campo"><span class="req">Tipo de obra</span><select data-f="tipoObra">
-        ${Object.entries(TIPOS_OBRA).map(([k, v]) => `<option value="${k}" ${p.tipoObra === k ? "selected" : ""}>${v}</option>`).join("")}</select></label>
-      ${(p.unidades || []).length
-        ? `<label class="campo"><span>Área construída total (m²)</span><input type="text" value="${fmtNum(res.area)}" disabled id="areaTotalUnid"></label>`
-        : campo("Área construída (m²)", "area", p, { req: true, num: true, extra: 'inputmode="decimal"' })}
-      <label class="campo"><span>${(p.unidades || []).length ? "Faixa da tabela (para todas as unidades)" : "Faixa da tabela"}</span><select data-f="categoria">${catOpts}</select></label>
-    </div><div class="grade" style="margin-top:12px">
-      ${campo("Início da obra (opcional)", "inicioObra", p, { tipo: "date" })}
-      ${p.fimObraSoAno
-        ? campo(p.decAnalisar ? "Ano de conclusão da obra (fato gerador)" : "Ano de conclusão da obra (opcional)", "fimObraAno", p, { req: !!p.decAnalisar, ph: "ex.: 2012", extra: 'inputmode="numeric" maxlength="4"' })
-        : campo(p.decAnalisar ? "Conclusão da obra (fato gerador)" : "Conclusão da obra (opcional)", "fimObra", p, { tipo: "date", req: !!p.decAnalisar })}
-    </div>
-    <label style="display:flex;gap:6px;align-items:center;margin-top:8px;font-size:13px"><input type="checkbox" data-f="fimObraSoAno" ${p.fimObraSoAno ? "checked" : ""}> Não é possível identificar a data exata da conclusão (casas antigas): informar só o ano</label>
-    ${tabelaUnidades(p, res)}
-    <div class="aviso info" id="infoFaixa">${infoFaixa(p, res)}</div></div>`;
-
+  const secObra = cub ? secaoObraCub(p, res) : secaoObraTabela(p, res);
   const secDec = `<div class="card"><h2>3. Decadência</h2>
     <div class="pergunta"><p>Analisar a decadência do direito de lançar o ISS desta obra?</p>
       <div class="opcoes"><label><input type="radio" name="decAn" data-radio="decAnalisar" value="nao" ${!p.decAnalisar ? "checked" : ""}> Não</label>
       <label><input type="radio" name="decAn" data-radio="decAnalisar" value="sim" ${p.decAnalisar ? "checked" : ""}> Sim — obra concluída há mais tempo</label></div></div>
-    ${p.decAnalisar ? `<div class="grade" style="margin-top:12px">
+    ${p.decAnalisar ? (cub ? camposDecadenciaCub(p, res) : `<div class="grade" style="margin-top:12px">
       <label class="campo" style="grid-column:1/-1"><span>Fundamento do prazo</span><select data-f="decFundamento">
         ${Object.entries(FUNDAMENTOS_DECADENCIA).map(([k, v]) => `<option value="${k}" ${p.decFundamento === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label>
       ${campo("Data de referência do lançamento (vazio = data do cálculo)", "decRef", p, { tipo: "date" })}
     </div>
     <h3>Provas da data de conclusão da obra</h3>
     <div class="opcoes" style="flex-direction:column;gap:6px">${PROVAS_DECADENCIA.map((t, i) => `<label><input type="checkbox" data-prova="${i}" ${(p.decProvas || []).includes(t) ? "checked" : ""}> ${esc(t)}</label>`).join("")}</div>
-    <label class="campo" style="margin-top:10px"><span>Descrição das provas (datas, números dos documentos…)</span><textarea data-f="decProvaDesc">${esc(p.decProvaDesc)}</textarea></label>
-    <div id="infoDecadencia">${infoDecadencia(res)}</div>` : ""}</div>`;
+    <label class="campo" style="margin-top:10px"><span>Descrição das provas (datas, números dos documentos…)</span><textarea data-f="decProvaDesc">${esc(p.decProvaDesc)}</textarea></label>`)
+      + `<div id="infoDecadencia">${infoDecadencia(res)}</div>` : ""}</div>`;
 
-  const r = v => p.temMaoDeObra === v ? "checked" : "";
-  let corpoMO = res.decaido ? `<div class="aviso info">Decadência reconhecida: o ISS apurado não será cobrado. A comprovação de mão de obra é opcional (serve apenas para registro do valor apurado).</div>` : "";
-  if (p.temMaoDeObra === false) {
-    corpoMO += `<div class="aviso warn"><b>Cálculo somente pela área.</b> Sem comprovação de mão de obra não há deduções: a base de cálculo é o valor total (área × valor do m²).</div>`;
-  } else if (p.temMaoDeObra === true) {
-    corpoMO += `<div class="opcoes" style="margin:12px 0">
-        <label><input type="checkbox" data-f="usaPropria" ${p.usaPropria ? "checked" : ""}> Mão de obra própria (folha de pagamento + rescisões)</label>
-        <label><input type="checkbox" data-f="usaTerceiros" ${p.usaTerceiros ? "checked" : ""}> Mão de obra de terceiros (notas fiscais de serviço)</label></div>
-      ${p.usaPropria ? tabelaPropria(p) : ""}${p.usaTerceiros ? tabelaTerceiros(p) : ""}
-      ${!p.usaPropria && !p.usaTerceiros ? `<div class="aviso err">Marque o tipo de mão de obra comprovada.</div>` : ""}`;
-  }
-  const secMO = `<div class="card"><h2>4. Mão de obra (deduções da base de cálculo)</h2>
-    <div class="pergunta"><p>O requerente apresentou comprovação de mão de obra (folha de pagamento/rescisões ou notas fiscais de serviço)?</p>
-      <div class="opcoes"><label><input type="radio" name="temMO" data-radio="temMaoDeObra" value="sim" ${r(true)}> Sim — informar deduções</label>
-      <label><input type="radio" name="temMO" data-radio="temMaoDeObra" value="nao" ${r(false)}> Não — calcular só pela área</label></div></div>
-    ${corpoMO}</div>`;
-
+  const secMO = cub ? secaoBaseCub(p, res) : secaoMaoDeObraTabela(p, res);
   const fx = db.config.fiscal;
   const cfgCampo = (rot, k, req) => `<label class="campo"><span class="${req ? "req" : ""}">${rot}</span><input type="text" data-cfg="fiscal.${k}" value="${esc(fx[k])}"></label>`;
   let blocoFiscal;
@@ -1919,7 +2256,137 @@ function vistaEditor(p) {
     <aside class="lateral"><div class="card" id="painelResultado">${painelResultado(p, res)}</div>
     <div class="card" id="painelCheck">${painelChecklist(p, res)}</div></aside></div>`;
 }
+// Seções 2 e 4 da regra antiga (tabela de valores por faixa, até 2026).
+function secaoObraTabela(p, res) {
+  const catOpts = [`<option value="auto" ${p.categoria === "auto" ? "selected" : ""}>Automática pela área (até 100 / 101 a 250 / acima de 250 m²)</option>`]
+    .concat(CATEGORIAS.map(c => `<option value="${c.id}" ${p.categoria === c.id ? "selected" : ""}>${c.nome}</option>`)).join("");
+  return `<div class="card"><h2>2. Dados da obra</h2><div class="grade">
+      <label class="campo"><span class="req">Tipo de obra</span><select data-f="tipoObra">
+        ${Object.entries(TIPOS_OBRA).map(([k, v]) => `<option value="${k}" ${p.tipoObra === k ? "selected" : ""}>${v}</option>`).join("")}</select></label>
+      ${(p.unidades || []).length
+        ? `<label class="campo"><span>Área construída total (m²)</span><input type="text" value="${fmtNum(res.area)}" disabled id="areaTotalUnid"></label>`
+        : campo("Área construída (m²)", "area", p, { req: true, num: true, extra: 'inputmode="decimal"' })}
+      <label class="campo"><span>${(p.unidades || []).length ? "Faixa da tabela (para todas as unidades)" : "Faixa da tabela"}</span><select data-f="categoria">${catOpts}</select></label>
+    </div><div class="grade" style="margin-top:12px">
+      ${campo("Início da obra (opcional)", "inicioObra", p, { tipo: "date" })}
+      ${p.fimObraSoAno
+        ? campo(p.decAnalisar ? "Ano de conclusão da obra (fato gerador)" : "Ano de conclusão da obra (opcional)", "fimObraAno", p, { req: !!p.decAnalisar, ph: "ex.: 2012", extra: 'inputmode="numeric" maxlength="4"' })
+        : campo(p.decAnalisar ? "Conclusão da obra (fato gerador)" : "Conclusão da obra (opcional)", "fimObra", p, { tipo: "date", req: !!p.decAnalisar })}
+    </div>
+    <label style="display:flex;gap:6px;align-items:center;margin-top:8px;font-size:13px"><input type="checkbox" data-f="fimObraSoAno" ${p.fimObraSoAno ? "checked" : ""}> Não é possível identificar a data exata da conclusão (casas antigas): informar só o ano</label>
+    ${tabelaUnidades(p, res)}
+    <div class="aviso info" id="infoFaixa">${infoFaixa(p, res)}</div></div>`;
+}
+function secaoMaoDeObraTabela(p, res) {
+  const r = v => p.temMaoDeObra === v ? "checked" : "";
+  let corpoMO = res.decaido ? `<div class="aviso info">Decadência reconhecida: o ISS apurado não será cobrado. A comprovação de mão de obra é opcional (serve apenas para registro do valor apurado).</div>` : "";
+  if (p.temMaoDeObra === false) {
+    corpoMO += `<div class="aviso warn"><b>Cálculo somente pela área.</b> Sem comprovação de mão de obra não há deduções: a base de cálculo é o valor total (área × valor do m²).</div>`;
+  } else if (p.temMaoDeObra === true) {
+    corpoMO += `<div class="opcoes" style="margin:12px 0">
+        <label><input type="checkbox" data-f="usaPropria" ${p.usaPropria ? "checked" : ""}> Mão de obra própria (folha de pagamento + rescisões)</label>
+        <label><input type="checkbox" data-f="usaTerceiros" ${p.usaTerceiros ? "checked" : ""}> Mão de obra de terceiros (notas fiscais de serviço)</label></div>
+      ${p.usaPropria ? tabelaPropria(p) : ""}${p.usaTerceiros ? tabelaTerceiros(p) : ""}
+      ${!p.usaPropria && !p.usaTerceiros ? `<div class="aviso err">Marque o tipo de mão de obra comprovada.</div>` : ""}`;
+  }
+  return `<div class="card"><h2>4. Mão de obra (deduções da base de cálculo)</h2>
+    <div class="pergunta"><p>O requerente apresentou comprovação de mão de obra (folha de pagamento/rescisões ou notas fiscais de serviço)?</p>
+      <div class="opcoes"><label><input type="radio" name="temMO" data-radio="temMaoDeObra" value="sim" ${r(true)}> Sim — informar deduções</label>
+      <label><input type="radio" name="temMO" data-radio="temMaoDeObra" value="nao" ${r(false)}> Não — calcular só pela área</label></div></div>
+    ${corpoMO}</div>`;
+}
+
+// ---------- Regra do CTM (CUB/m², a partir de 2027): seções 2, 3 e 4 ----------
+// Opções de projeto-padrão, com o valor do CUB do mês quando cadastrado.
+function opcoesPadrao(sel, valores, vazio) {
+  return `<option value="" ${!sel ? "selected" : ""}>${esc(vazio)}</option>` + PADROES_CUB.map(c =>
+    `<option value="${c.id}" ${sel === c.id ? "selected" : ""}>${esc(c.id)} – ${esc(c.nome)}${valores && valores[c.id] ? ` (${fmtBRL(valores[c.id])}/m²)` : ""}</option>`).join("");
+}
+function secaoObraCub(p, res) {
+  const demol = res.demolicao, porCub = res.apuracao === "cub";
+  const l = cubDe(p)[res.cubMes], valores = l ? l.valores : null;
+  const unid = (p.unidades || []).length;
+  const fim = p.fimObraSoAno
+    ? campo(demol ? "Ano de conclusão da demolição (fato gerador)" : "Ano de conclusão da obra (fato gerador)", "fimObraAno", p, { req: porCub || !!p.decAnalisar, ph: "ex.: 2012", extra: 'inputmode="numeric" maxlength="4"' })
+    : campo(demol ? "Conclusão da demolição (fato gerador)" : "Conclusão da obra (fato gerador)", "fimObra", p, { tipo: "date", req: porCub || !!p.decAnalisar });
+  return `<div class="card"><h2>2. Dados da obra</h2><div class="grade">
+      <label class="campo"><span class="req">Tipo de obra</span><select data-f="tipoObra">
+        ${Object.entries(TIPOS_OBRA).map(([k, v]) => `<option value="${k}" ${p.tipoObra === k ? "selected" : ""}>${v}</option>`).join("")}</select></label>
+      ${demol ? "" : `<label class="campo"><span class="req">Forma de apuração</span><select data-f="apuracao">
+        <option value="cub" ${porCub ? "selected" : ""}>Estimativa pelo CUB/m² (sem documentos que comprovem o preço)</option>
+        <option value="preco" ${porCub ? "" : "selected"}>Preço do serviço comprovado (contrato ou nota fiscal)</option></select></label>`}
+      ${unid
+        ? `<label class="campo"><span>Área construída total (m²)</span><input type="text" value="${fmtNum(res.area)}" disabled id="areaTotalUnid"></label>`
+        : campo(demol ? "Área demolida (m²)" : "Área construída (m², da planta aprovada)", "area", p, { req: true, num: true, extra: 'inputmode="decimal"' })}
+    </div>
+    ${porCub ? `<div class="grade" style="margin-top:12px">
+      <label class="campo" style="grid-column:span 2"><span class="${unid ? "" : "req"}">${unid ? "Projeto-padrão do CUB (para as unidades sem projeto próprio)" : "Projeto-padrão do CUB (informado pela Secretaria de Planejamento)"}</span>
+        <select data-f="padraoCub">${opcoesPadrao(p.padraoCub, valores, "Selecione o projeto-padrão…")}</select></label>
+      ${campo("CNO da obra (Cadastro Nacional de Obras)", "cno", p, { ph: "ex.: 90.000.12345/67" })}
+    </div>` : ""}
+    <div class="grade" style="margin-top:12px">
+      ${campo(demol ? "Início da demolição (opcional)" : "Início da obra (opcional)", "inicioObra", p, { tipo: "date" })}
+      ${fim}
+      ${porCub ? `<label class="campo"><span>Mês do CUB (vazio = mês da conclusão)</span><input type="month" data-f="cubMes" value="${esc(p.cubMes || "")}" placeholder="AAAA-MM"></label>` : ""}
+    </div>
+    <label style="display:flex;gap:6px;align-items:center;margin-top:8px;font-size:13px"><input type="checkbox" data-f="fimObraSoAno" ${p.fimObraSoAno ? "checked" : ""}> Não é possível identificar a data exata da conclusão (casas antigas): informar só o ano</label>
+    ${porCub || unid ? tabelaUnidades(p, res) : ""}
+    <div class="aviso info" id="infoFaixa">${infoFaixa(p, res)}</div></div>`;
+}
+function camposDecadenciaCub(p, res) {
+  const provas = PROVAS_DECADENCIA_CTM;
+  return `<div class="aviso info" style="margin-top:12px">Prazo para lançar: 5 anos, contados do 1º dia do ano seguinte à conclusão da obra (CTM, art. 439, I; CTN, art. 173, I). A prova da data de conclusão cabe ao contribuinte.</div>
+    <div class="grade">${campo("Data de referência do lançamento (vazio = data do cálculo)", "decRef", p, { tipo: "date" })}</div>
+    <h3>Provas da data de conclusão da obra</h3>
+    <div class="opcoes" style="flex-direction:column;gap:6px">${provas.map((x, i) => `<label><input type="checkbox" data-prova="${i}" ${(p.decProvas || []).includes(x.t) ? "checked" : ""}> ${esc(x.t)}
+      <small class="muted">${x.principal ? "— o Município consegue conferir" : "— só complementa"}</small></label>`).join("")}</div>
+    <label class="campo" style="margin-top:10px"><span>Descrição das provas (datas, números dos documentos…)</span><textarea data-f="decProvaDesc">${esc(p.decProvaDesc)}</textarea></label>
+    ${res.apuracao === "cub" ? `<label style="display:flex;gap:6px;align-items:center;margin-top:10px;font-size:13px"><input type="checkbox" data-f="decParcial" ${p.decParcial ? "checked" : ""}>
+      A prova abrange só parte da área: só a área comprovadamente antiga sai da cobrança (marque-a nas unidades, na seção 2)</label>
+      ${p.decParcial ? `<div class="aviso info">A data informada na seção 2 é a da área antiga. Para a área restante, informe o <b>mês do CUB</b> (em regra, o do pedido de habite-se ou de legalização).</div>` : ""}` : ""}`;
+}
+function secaoBaseCub(p, res) {
+  const decInfo = res.decaido ? `<div class="aviso info">Decadência reconhecida para toda a obra: nada a pagar. Os dados abaixo são opcionais.</div>` : "";
+  if (res.apuracao === "preco") return `<div class="card"><h2>4. Base de cálculo — preço do serviço</h2>${decInfo}
+    <p class="muted" style="margin-top:0">Com contrato ou nota fiscal que comprove o preço, a base de cálculo é o preço dos serviços. Só podem ser deduzidos os materiais <b>produzidos pelo próprio prestador fora do local da obra e vendidos por ele com destaque de ICMS</b> (LC 116/2003, subitem 7.02; STJ, REsp 1.916.376/RS). Materiais comprados de terceiros e aplicados na obra não são deduzidos, ainda que a nota de compra tenha ICMS.</p>
+    <div class="grade">
+      ${campo("Preço dos serviços (R$)", "precoServico", p, { req: true, num: true, extra: 'inputmode="decimal"' })}
+      ${campo("Materiais produzidos pelo prestador, com ICMS (R$)", "materiaisPrestador", p, { num: true, extra: 'inputmode="decimal"' })}
+    </div>
+    <label class="campo" style="margin-top:12px"><span>Contrato / notas fiscais do preço e dos materiais deduzidos (números, datas, emitente)</span><textarea data-f="materiaisDesc">${esc(p.materiaisDesc)}</textarea></label></div>`;
+  if (res.demolicao) {
+    const r = v => p.demolPreco === v ? "checked" : "";
+    let corpo = "";
+    if (p.demolPreco === true) corpo = `<div class="grade" style="margin-top:12px">
+        ${campo("Preço do serviço recebido em dinheiro (R$)", "precoDemolicao", p, { req: true, num: true, extra: 'inputmode="decimal"' })}
+        ${campo("Valor dos materiais do desmonte recebidos pelo prestador (R$)", "materiaisDemolicao", p, { num: true, extra: 'inputmode="decimal"' })}</div>`;
+    else if (p.demolPreco === false) corpo = `<div class="grade" style="margin-top:12px">
+        ${campo("Valor arbitrado pelo preço de mercado (R$)", "valorArbitrado", p, { req: true, num: true, extra: 'inputmode="decimal"' })}</div>
+      <label class="campo" style="margin-top:12px"><span class="req">Fundamentação do arbitramento (fontes do preço de mercado corrente em Araguari)</span><textarea data-f="arbitramentoDesc">${esc(p.arbitramentoDesc)}</textarea></label>`;
+    return `<div class="card"><h2>4. Base de cálculo — demolição</h2>${decInfo}
+      <p class="muted" style="margin-top:0">A base de cálculo é o preço do serviço, <b>incluindo o que o prestador recebeu em dinheiro ou em materiais do desmonte</b> (CTM, art. 32, § 8º, V), com alíquota de 5% sobre a base integral. A alíquota de 3% e a redução da base a 30% vinham de legislação revogada e não se aplicam; a estimativa da demolição por m² (art. 32, § 8º, VI) depende de decreto.</p>
+      <div class="pergunta"><p>O preço do serviço de demolição foi comprovado (contrato ou nota fiscal)?</p>
+        <div class="opcoes"><label><input type="radio" name="demolPreco" data-radio="demolPreco" value="sim" ${r(true)}> Sim — informar o preço</label>
+        <label><input type="radio" name="demolPreco" data-radio="demolPreco" value="nao" ${r(false)}> Não — arbitrar pelo preço de mercado (CTM, art. 33, I)</label></div></div>
+      ${corpo}</div>`;
+  }
+  const r = v => p.temMaoDeObra === v ? "checked" : "";
+  let corpo = decInfo;
+  if (p.temMaoDeObra === false) corpo += `<div class="aviso warn"><b>Sem deduções.</b> A base de cálculo é o valor total da obra (área × CUB/m²).</div>`;
+  else if (p.temMaoDeObra === true) corpo += `<div class="opcoes" style="margin:12px 0">
+        <label><input type="checkbox" data-f="usaPropria" ${p.usaPropria ? "checked" : ""}> Empregados com carteira (folha e rescisões, eSocial vinculado ao CNO da obra)</label>
+        <label><input type="checkbox" data-f="usaTerceiros" ${p.usaTerceiros ? "checked" : ""}> Notas fiscais de serviços dos subitens 7.02 e 7.05 emitidas para a obra</label></div>
+      ${p.usaPropria ? tabelaPropria(p) : ""}${p.usaTerceiros ? tabelaTerceiros(p) : ""}
+      ${!p.usaPropria && !p.usaTerceiros ? `<div class="aviso err">Marque o tipo de dedução comprovada.</div>` : ""}`;
+  return `<div class="card"><h2>4. Deduções da base de cálculo</h2>
+    <p class="muted" style="margin-top:0">Só se deduz o que estiver comprovado por documento: a mão de obra de empregados com carteira (relação de emprego não é serviço tributado — LC 116/2003, art. 2º, II) e os serviços já tributados. <b>Materiais não são deduzidos</b>: o CUB é usado inteiro, e o desconto presumido de materiais (CTM, art. 32, § 7º) depende de decreto.</p>
+    <div class="pergunta"><p>O requerente apresentou documentos para dedução (empregados com carteira no eSocial do CNO da obra ou notas fiscais de serviços dos subitens 7.02 e 7.05 emitidas para a obra)?</p>
+      <div class="opcoes"><label><input type="radio" name="temMO" data-radio="temMaoDeObra" value="sim" ${r(true)}> Sim — informar deduções</label>
+      <label><input type="radio" name="temMO" data-radio="temMaoDeObra" value="nao" ${r(false)}> Não — sem deduções</label></div></div>
+    ${corpo}</div>`;
+}
 function tabelaUnidades(p, res) {
+  if (res.regra === "cub") return tabelaUnidadesCub(p, res);
   const us = p.unidades || [];
   if (!us.length) return `<div class="acoes" style="margin-top:10px"><button class="btn peq" data-acao="dividirUnidades">Dividir em unidades (casas, salas…)</button>
     <span class="muted" style="font-size:12px">Com várias unidades, cada uma é calculada na sua faixa da tabela.</span></div>`;
@@ -1939,15 +2406,55 @@ function tabelaUnidades(p, res) {
     <div class="acoes" style="margin-top:6px"><button class="btn peq" data-acao="addLinha" data-l="unidades">+ Adicionar unidade</button>
     <button class="btn peq perigo" data-acao="juntarUnidades">Calcular como área única</button></div>`;
 }
+// Unidades na regra do CUB: cada uma com o seu projeto-padrão; com decadência de parte da área, marca-se a área antiga.
+function tabelaUnidadesCub(p, res) {
+  const us = p.unidades || [];
+  if (!us.length) return `<div class="acoes" style="margin-top:10px"><button class="btn peq" data-acao="dividirUnidades">Dividir em unidades (casas, salas…)</button>
+    <span class="muted" style="font-size:12px">Com várias unidades, cada uma pode ter o seu projeto-padrão.</span></div>`;
+  const l = cubDe(p)[res.cubMes], valores = l ? l.valores : null;
+  const calc = res.unidades || [];
+  const parcial = res.decParcial;
+  const rows = us.map((u, i) => {
+    const c = calc.find(x => x.indice === i);
+    return `<tr><td><input type="text" data-l="unidades" data-i="${i}" data-c="rotulo" value="${esc(u.rotulo)}" placeholder="Unidade ${i + 1}"></td>
+      <td><input type="text" data-l="unidades" data-i="${i}" data-c="area" data-num inputmode="decimal" value="${u.area === "" || u.area == null ? "" : fmtNum(parseNum(u.area))}" style="text-align:right;min-width:90px"></td>
+      <td><select data-l="unidades" data-i="${i}" data-c="padrao">${opcoesPadrao(u.padrao || "", valores, p.padraoCub ? `O do processo (${p.padraoCub})` : "O do processo (não informado)")}</select></td>
+      ${parcial ? `<td style="text-align:center"><input type="checkbox" data-l="unidades" data-i="${i}" data-c="antiga" ${u.antiga ? "checked" : ""} aria-label="Área antiga"></td>` : ""}
+      <td class="num" data-unid="${i}">${celulaUnidadeCub(c)}</td>
+      <td><button class="btn peq perigo" data-acao="remLinha" data-l="unidades" data-i="${i}" title="Remover">✕</button></td></tr>`;
+  }).join("");
+  return `<h3>Unidades (cada uma com o seu projeto-padrão)</h3><div class="rolagem"><table class="dados"><thead><tr><th>Unidade</th><th>Área (m²)</th><th>Projeto-padrão</th>${parcial ? "<th>Área antiga<br>(prova)</th>" : ""}<th class="num">Valor</th><th></th></tr></thead>
+    <tbody>${rows}</tbody></table></div>
+    <div class="acoes" style="margin-top:6px"><button class="btn peq" data-acao="addLinha" data-l="unidades">+ Adicionar unidade</button>
+    <button class="btn peq perigo" data-acao="juntarUnidades">Calcular como área única</button></div>`;
+}
+const celulaUnidadeCub = c => !c ? "—" : c.decaida ? `${esc(c.padrao || "—")}<br><b>decaída</b>` : `${c.valorM2 ? fmtBRL(c.valorM2) + "/m²" : "—"} · ${esc(c.padrao || "—")}<br><b>${fmtBRL(c.valor)}</b>`;
 function infoFaixa(p, res) {
+  if (res.regra === "cub") return infoCub(p, res);
   if (res.erros.length) return esc(res.erros.join(" "));
   if (res.unidades) return `Ano ${res.ano} · Por unidade: ${esc(descreverUnidades(res))} · Total: <b>${fmtBRL(res.valorImovel)}</b> · Alíquota: <b>${fmtPct(res.aliquota)}</b>${res.demolicao ? ` · Base reduzida a <b>${fmtPct(res.percBC)}</b> (demolição)` : ""}`;
   return `Ano ${res.ano} · Faixa: <b>${esc(res.categoriaNome)}</b> · Valor do m²: <b>${fmtBRL(res.valorM2)}</b> · Alíquota: <b>${fmtPct(res.aliquota)}</b>${res.demolicao ? ` · Base reduzida a <b>${fmtPct(res.percBC)}</b> (demolição)` : ""}`;
 }
+// Resumo da regra do CUB abaixo dos dados da obra.
+function infoCub(p, res) {
+  const partes = [];
+  if (res.apuracao === "cub") {
+    if (res.decaido) partes.push("Decadência de toda a obra: não há ISS a lançar.");
+    else {
+      if (res.cubMes) partes.push(`CUB/m² de <b>${esc(mesExtenso(res.cubMes))}</b> ${res.cubMesAuto ? "(mês da conclusão)" : "(informado)"}`);
+      if (res.unidades) partes.push(`Por unidade: ${esc(descreverUnidades(res))}`);
+      else if (res.padrao) partes.push(`Projeto-padrão <b>${esc(res.padrao)}</b>${res.valorM2 ? `: <b>${fmtBRL(res.valorM2)}</b>/m²` : ""}`);
+      if (res.valorImovel) partes.push(`Valor da obra: <b>${fmtBRL(res.valorImovel)}</b>`);
+    }
+  } else if (res.apuracao === "preco") partes.push("Base de cálculo: preço dos serviços (seção 4).");
+  else partes.push("Base de cálculo: preço do serviço de demolição ou arbitramento (seção 4).");
+  partes.push(`Alíquota: <b>${fmtPct(res.aliquota)}</b>`);
+  return (res.erros.length && !res.decaido ? `<b>${esc(res.erros.join(" "))}</b><br>` : "") + partes.join(" · ");
+}
 function seletorGlosa(lista, i, l) {
   return `<select data-l="${lista}" data-i="${i}" data-c="aceita"><option value="1" ${l.aceita !== false ? "selected" : ""}>Aceita</option><option value="0" ${l.aceita === false ? "selected" : ""}>Glosada</option></select>
     ${l.aceita === false ? `<select data-l="${lista}" data-i="${i}" data-c="motivo" style="margin-top:4px"><option value="">Motivo da glosa…</option>
-      ${MOTIVOS_GLOSA.map(m => `<option ${l.motivo === m ? "selected" : ""}>${esc(m)}</option>`).join("")}</select>
+      ${motivosDaRegra(proc() || {}).map(m => `<option ${l.motivo === m ? "selected" : ""}>${esc(m)}</option>`).join("")}${l.motivo && !motivosDaRegra(proc() || {}).includes(l.motivo) ? `<option selected>${esc(l.motivo)}</option>` : ""}</select>
       ${l.motivo === "Outro" ? `<input type="text" data-l="${lista}" data-i="${i}" data-c="motivoTexto" placeholder="Descreva" value="${esc(l.motivoTexto || "")}" style="margin-top:4px">` : ""}` : ""}`;
 }
 function tabelaPropria(p) {
@@ -1961,7 +2468,7 @@ function tabelaPropria(p) {
     <td class="num" data-total-propria="${i}">${fmtBRL(totalLinhaPropria(l))}</td>
     <td style="min-width:150px">${seletorGlosa("propria", i, l)}</td>
     <td><button class="btn peq perigo" data-acao="remLinha" data-l="propria" data-i="${i}" title="Remover">✕</button></td></tr>`).join("");
-  return `<h3>Anexo I — Mão de obra própria</h3><div class="rolagem"><table class="dados"><thead><tr><th>Competência</th><th>Empregado</th><th>Tipo</th><th>Salário</th><th>INSS</th><th>FGTS</th><th class="num">Total</th><th>Situação</th><th></th></tr></thead>
+  return `<h3>${ehCub(p) ? "Anexo I — Empregados com carteira (eSocial vinculado ao CNO da obra)" : "Anexo I — Mão de obra própria"}</h3><div class="rolagem"><table class="dados"><thead><tr><th>Competência</th><th>Empregado</th><th>Tipo</th><th>Salário</th><th>INSS</th><th>FGTS</th><th class="num">Total</th><th>Situação</th><th></th></tr></thead>
     <tbody id="linhasPropria">${rows || `<tr><td colspan="9" class="muted">Nenhum lançamento.</td></tr>`}</tbody></table></div>
     <button class="btn peq" data-acao="addLinha" data-l="propria" style="margin-top:6px">+ Adicionar competência</button>
     <span class="muted" style="font-size:12px;margin-left:6px">Os lançamentos ficam em ordem de competência.</span>`;
@@ -1975,12 +2482,13 @@ function tabelaTerceiros(p) {
     <td><input type="text" data-l="terceiros" data-i="${i}" data-c="valor" data-num inputmode="decimal" value="${n.valor === "" || n.valor == null ? "" : fmtNum(parseNum(n.valor))}" style="text-align:right;min-width:90px"></td>
     <td style="min-width:150px">${seletorGlosa("terceiros", i, n)}</td>
     <td><button class="btn peq perigo" data-acao="remLinha" data-l="terceiros" data-i="${i}" title="Remover">✕</button></td></tr>`).join("");
-  return `<h3>Anexo II — Mão de obra de terceiros</h3><div class="rolagem"><table class="dados"><thead><tr><th>Data</th><th>Nº da NF</th><th>Cód. mobiliário</th><th>Razão social</th><th>Valor</th><th>Situação</th><th></th></tr></thead>
+  return `<h3>${ehCub(p) ? "Anexo II — Notas fiscais de serviços (subitens 7.02 e 7.05)" : "Anexo II — Mão de obra de terceiros"}</h3><div class="rolagem"><table class="dados"><thead><tr><th>Data</th><th>Nº da NF</th><th>Cód. mobiliário</th><th>Razão social</th><th>Valor</th><th>Situação</th><th></th></tr></thead>
     <tbody id="notasTerceiros">${rows || `<tr><td colspan="7" class="muted">Nenhuma nota.</td></tr>`}</tbody></table></div>
     <button class="btn peq" data-acao="addLinha" data-l="terceiros" style="margin-top:6px">+ Adicionar nota fiscal</button>
     <span class="muted" style="font-size:12px;margin-left:6px">As notas ficam em ordem de data de emissão.</span>`;
 }
 function painelResultado(p, res) {
+  if (res.regra === "cub") return painelResultadoCub(p, res);
   const linha = (a, b, cls = "") => `<div class="${cls}"><span>${a}</span><span>${b}</span></div>`;
   return `<div class="acoes" style="justify-content:space-between;margin-bottom:8px"><h2 style="margin:0">Cálculo</h2>
     <button class="btn peq" data-acao="recalcular" title="Refaz o cálculo, os documentos e o resumo da leitura automática com os dados que estão na tela">↻ Recalcular</button></div>
@@ -2001,6 +2509,37 @@ function painelResultado(p, res) {
     ${res.decadencia.analisada ? `<div class="aviso ${res.decaido ? "ok" : (res.decadencia.erros.length ? "err" : "warn")}">${resumoDecadencia(res.decadencia)}</div>` : ""}
     ${p.temMaoDeObra === false ? `<div class="aviso warn">Sem comprovação de mão de obra: cálculo só pela área.</div>` : ""}
     ${p.temMaoDeObra === null && !res.decaido ? `<div class="aviso info">Responda à pergunta sobre a comprovação de mão de obra.</div>` : ""}`;
+}
+function painelResultadoCub(p, res) {
+  const linha = (a, b, cls = "") => `<div class="${cls}"><span>${a}</span><span>${b}</span></div>`;
+  let corpo = "";
+  if (res.apuracao === "cub") {
+    corpo += res.unidades ? res.unidades.map(u => linha(`${esc(u.rotulo)} (${fmtNum(u.area)} m² × ${u.decaida ? "decaída" : fmtBRL(u.valorM2)})`, u.decaida ? "—" : fmtBRL(u.valor))).join("")
+      : linha(`CUB/m² ${esc(mesBR(res.cubMes) || "—")} (${esc(res.padrao || "—")})`, fmtBRL(res.valorM2));
+    corpo += linha("Área construída", fmtNum(res.area) + " m²");
+    if (res.areaDecaida) corpo += linha("Área antiga (decaída)", fmtNum(res.areaDecaida) + " m²") + linha("Área lançada", fmtNum(res.areaTributada) + " m²");
+    corpo += linha("Valor da obra (área × CUB/m²)", fmtBRL(res.valorImovel));
+    corpo += linha("(−) Empregados com carteira", fmtBRL(res.propriaAceita)) + linha("(−) Notas de serviços (7.02/7.05)", fmtBRL(res.terceirosAceita));
+    if (res.glosado) corpo += linha("Valores glosados (não deduzidos)", fmtBRL(res.glosado));
+  } else if (res.apuracao === "preco") {
+    corpo += linha("Preço dos serviços", fmtBRL(res.preco)) + linha("(−) Materiais do prestador (com ICMS)", fmtBRL(res.materiaisPrestador));
+  } else if (res.apuracao === "arbitramento") {
+    corpo += linha("Valor arbitrado (art. 33, I)", fmtBRL(res.valorArbitrado));
+  } else {
+    corpo += linha("Preço do serviço", fmtBRL(res.preco)) + linha("Materiais do desmonte recebidos", fmtBRL(res.materiaisDesmonte));
+  }
+  return `<div class="acoes" style="justify-content:space-between;margin-bottom:8px"><h2 style="margin:0">Cálculo</h2>
+    <button class="btn peq" data-acao="recalcular" title="Refaz o cálculo, os documentos e o resumo da leitura automática com os dados que estão na tela">↻ Recalcular</button></div>
+    <div class="aviso info" style="margin-top:0">Regra do CTM (CUB/m²) — ${esc(APURACOES[res.apuracao])}</div>
+    ${res.erros.length && !res.decaido ? `<div class="aviso err">${esc(res.erros.join(" "))}</div>` : ""}
+    <div class="resumo">${corpo}
+    ${linha("Base de cálculo", fmtBRL(res.base))}
+    ${linha("Alíquota", fmtPct(res.aliquota))}
+    ${res.decadencia.analisada ? linha("ISS apurado", fmtBRL(res.issApurado)) : ""}
+    ${linha("ISS a pagar", fmtBRL(res.iss), "total")}</div>
+    ${res.decadencia.analisada ? `<div class="aviso ${res.decaido || res.decaidoParcial ? "ok" : (res.decadencia.erros.length ? "err" : "warn")}">${resumoDecadencia(res.decadencia)}${res.decaidoParcial ? ` Só a área antiga (${fmtNum(res.areaDecaida)} m²) sai da cobrança.` : ""}</div>` : ""}
+    ${res.apuracao === "cub" && p.temMaoDeObra === false ? `<div class="aviso warn">Sem deduções: base de cálculo = área × CUB/m².</div>` : ""}
+    ${res.apuracao === "cub" && p.temMaoDeObra === null && !res.decaido ? `<div class="aviso info">Responda à pergunta sobre as deduções.</div>` : ""}`;
 }
 function painelChecklist(p, res) {
   const it = checklist(p, res);
@@ -2038,6 +2577,7 @@ function assinaturaDoc(p) {
 }
 function motivoTexto(l) { return l.motivo === "Outro" ? (l.motivoTexto || "Outro") : (l.motivo || "—"); }
 function docMemoria(p, res) {
+  if (res.regra === "cub") return docMemoriaCub(p, res);
   let anexos = "";
   if (res.comMaoDeObra) {
     if (p.usaPropria) {
@@ -2084,6 +2624,7 @@ function docMemoria(p, res) {
   return `<div class="folha">${cabecalhoDoc(p)}<h2 class="titulo">Memória de cálculo — ISS Construção Civil</h2>${identDoc(p)}${anexos}${resumo}${assinaturaDoc(p)}</div>`;
 }
 function textoDecisaoPadrao(p, res) {
+  if (res.regra === "cub") return textoDecisaoCub(p, res);
   const obra = res.demolicao ? "demolição" : "construção civil";
   const rel = [`Trata-se de processo de apuração do Imposto Sobre Serviços de Qualquer Natureza – ISS incidente sobre serviços de ${obra} realizados no imóvel situado em ${esc(p.endereco || "—")}, CCI ${esc(p.cci || "—")}, de interesse de ${esc(p.requerente || "—")}, CPF/CNPJ ${esc(p.documento || "—")}, com área de ${fmtNum(res.area)} m², para fins de expedição do Habite-se.`];
   if (!res.comMaoDeObra && !(p.temMaoDeObra === null && res.decaido)) rel.push("O requerente não apresentou comprovação de mão de obra própria ou de terceiros.");
@@ -2118,6 +2659,142 @@ function textoDecisaoPadrao(p, res) {
     <h3>II – Fundamentação</h3>${fund.map(t => `<p>${t}</p>`).join("")}
     <h3>III – Decisão</h3><p>${disp}</p>`;
 }
+// ---------- Documentos da regra do CTM (CUB/m², a partir de 2027) ----------
+function anexosDeducoesCub(p, res) {
+  let anexos = "";
+  if (p.usaPropria) {
+    const rows = folhaEmOrdem(p.propria).map(l => `<tr><td>${competenciaBR(l.competencia)}</td><td>${esc(l.nome || "")}</td><td>${l.tipo === "rescisao" ? "Rescisão" : "Folha"}</td>
+      <td class="num">${fmtNum(parseNum(l.salario))}</td><td class="num">${fmtNum(parseNum(l.inss))}</td><td class="num">${fmtNum(parseNum(l.fgts))}</td>
+      <td class="num">${fmtNum(totalLinhaPropria(l))}</td><td>${l.aceita === false ? "Glosada" : "Aceita"}</td></tr>`).join("");
+    anexos += `<h3>Anexo I — Empregados com carteira (eSocial – CNO ${esc(p.cno || "—")})</h3><table><thead><tr><th>Competência</th><th>Empregado</th><th>Tipo</th><th class="num">Salário</th><th class="num">INSS</th><th class="num">FGTS</th><th class="num">Total</th><th>Situação</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="8">—</td></tr>`}<tr><th colspan="6">TOTAL EMPREGADOS COM CARTEIRA (aceito)</th><th class="num">${fmtNum(res.propriaAceita)}</th><th></th></tr></tbody></table>`;
+  }
+  if (p.usaTerceiros) {
+    const rows = notasEmOrdem(p.terceiros).map(n => `<tr><td>${dataBR(n.data)}</td><td>${esc(n.nf)}</td><td>${esc(n.codMob)}</td><td>${esc(n.razao)}</td>
+      <td class="num">${fmtNum(parseNum(n.valor))}</td><td>${n.aceita === false ? "Glosada" : "Aceita"}</td></tr>`).join("");
+    anexos += `<h3>Anexo II — Notas fiscais de serviços (subitens 7.02 e 7.05)</h3><table><thead><tr><th>Data</th><th>Nº da NF</th><th>Cód. mobiliário</th><th>Razão social</th><th class="num">Valor</th><th>Situação</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="6">—</td></tr>`}<tr><th colspan="4">TOTAL NOTAS DE SERVIÇOS (aceito)</th><th class="num">${fmtNum(res.terceirosAceita)}</th><th></th></tr></tbody></table>`;
+  }
+  const glosas = [...(p.usaPropria ? folhaEmOrdem(p.propria).map(l => ({ d: `Folha ${competenciaBR(l.competencia)}${l.nome ? ` – ${l.nome}` : ""}${l.tipo === "rescisao" ? " (rescisão)" : ""}`, v: totalLinhaPropria(l), l })) : []),
+    ...(p.usaTerceiros ? notasEmOrdem(p.terceiros).map(n => ({ d: `NF ${n.nf} – ${n.razao}`, v: parseNum(n.valor), l: n })) : [])].filter(x => x.l.aceita === false);
+  if (glosas.length) anexos += `<h3>Valores glosados</h3><table><thead><tr><th>Documento</th><th class="num">Valor</th><th>Motivo</th></tr></thead><tbody>
+    ${glosas.map(g => `<tr><td>${esc(g.d)}</td><td class="num">${fmtNum(g.v)}</td><td>${esc(motivoTexto(g.l))}</td></tr>`).join("")}</tbody></table>`;
+  return anexos;
+}
+function docMemoriaCub(p, res) {
+  const L = (a, b, cls = "") => `<tr class="${cls}"><td>${a}</td><td class="num">${b}</td></tr>`;
+  let anexos = "", tabUnid = "", apur = L("Tipo de obra", esc(TIPOS_OBRA[p.tipoObra])) + L("Forma de apuração", esc(APURACOES[res.apuracao]));
+  const notas = [];
+  if (res.apuracao === "cub") {
+    if (res.comMaoDeObra) anexos = anexosDeducoesCub(p, res);
+    else if (res.decaido) anexos = `<h3>Deduções</h3><p>Deduções não analisadas, em razão do reconhecimento da decadência.</p>`;
+    else anexos = `<h3>Deduções</h3><p>Não foram apresentados documentos de dedução (empregados com carteira no eSocial do CNO da obra ou notas fiscais de serviços dos subitens 7.02 e 7.05 emitidas para a obra). A base de cálculo é o valor total da obra pelo CUB/m², sem deduções.</p>`;
+    if (res.unidades) tabUnid = `<h3>Unidades</h3><table><thead><tr><th>Unidade</th><th class="num">Área (m²)</th><th>Projeto-padrão</th><th class="num">CUB/m²</th><th class="num">Valor</th></tr></thead><tbody>
+      ${res.unidades.map(u => `<tr><td>${esc(u.rotulo)}</td><td class="num">${fmtNum(u.area)}</td><td>${esc(u.padrao || "—")}</td><td class="num">${u.decaida ? "—" : fmtBRL(u.valorM2)}</td><td class="num">${u.decaida ? "área antiga (decaída)" : fmtBRL(u.valor)}</td></tr>`).join("")}
+      <tr><th>Total</th><th class="num">${fmtNum(res.area)}</th><th colspan="2"></th><th class="num">${fmtBRL(res.valorImovel)}</th></tr></tbody></table>`;
+    if (!(res.decaido && !res.valorImovel)) {
+      apur += (res.unidades ? L("Projeto-padrão (ABNT NBR 12721)", "Por unidade") : L("Projeto-padrão (ABNT NBR 12721)", esc(nomePadrao(res.padrao))))
+        + L("Mês de referência do CUB/m²", esc(mesExtenso(res.cubMes)) + (res.cubMesAuto ? " (conclusão da obra)" : ""))
+        + (res.unidades ? "" : L("CUB/m² total, sem desoneração (SINDUSCON-MG)", fmtBRL(res.valorM2)));
+    }
+    apur += L("Área construída", fmtNum(res.area) + " m²");
+    if (res.areaDecaida) apur += L("Área antiga, alcançada pela decadência", fmtNum(res.areaDecaida) + " m²") + L("Área lançada", fmtNum(res.areaTributada) + " m²");
+    if (!(res.decaido && !res.valorImovel)) apur += L("Valor da obra (área × CUB/m²)", fmtBRL(res.valorImovel)) + L("Total de deduções", fmtBRL(res.deducoes)) + L("Base de cálculo (valor da obra − deduções)", fmtBRL(res.base));
+    notas.push("CUB/m²: valor total do projeto-padrão enquadrado, versão sem desoneração, divulgado pelo SINDUSCON-MG (CTM, art. 32, § 8º, II). Materiais não são deduzidos do CUB.");
+  } else if (res.apuracao === "preco") {
+    apur += L("Área construída", fmtNum(res.area) + " m²") + L("Preço dos serviços", fmtBRL(res.preco))
+      + L("(−) Materiais produzidos pelo prestador fora da obra, com ICMS", fmtBRL(res.materiaisPrestador)) + L("Base de cálculo", fmtBRL(res.base));
+    if ((p.materiaisDesc || "").trim()) notas.push("Documentos: " + esc(p.materiaisDesc.trim()));
+  } else {
+    apur += L("Área demolida", fmtNum(res.area) + " m²") + (res.apuracao === "arbitramento"
+      ? L("Valor arbitrado pelo preço de mercado (CTM, art. 33, I)", fmtBRL(res.valorArbitrado))
+      : L("Preço do serviço (em dinheiro)", fmtBRL(res.preco)) + L("Materiais do desmonte recebidos pelo prestador", fmtBRL(res.materiaisDesmonte))) + L("Base de cálculo", fmtBRL(res.base));
+    if (res.apuracao === "arbitramento" && (p.arbitramentoDesc || "").trim()) notas.push("Fundamentação do arbitramento: " + esc(p.arbitramentoDesc.trim()));
+  }
+  apur += res.decaido
+    ? (res.valorImovel ? L(`Imposto apurado (BC × alíquota ${fmtPct(res.aliquota)})`, fmtBRL(res.issApurado)) : "") + L("ISS a pagar (crédito extinto pela decadência)", fmtBRL(0), "destaque")
+    : L(`Imposto a pagar (BC × alíquota ${fmtPct(res.aliquota)})`, fmtBRL(res.iss), "destaque");
+  const resumo = tabUnid + `<h3>Apuração</h3><table class="resumo-doc">${apur}</table>
+    ${tabelaDecadenciaDoc(res.decadencia, res)}
+    ${res.deducoesExcedem ? `<p class="nota">As deduções comprovadas superam o valor apurado; a base de cálculo foi considerada igual a zero.</p>` : ""}
+    ${notas.map(n => `<p class="nota">${n}</p>`).join("")}
+    <p class="nota">Valores arredondados em centavos em cada etapa do cálculo.</p>`;
+  return `<div class="folha">${cabecalhoDoc(p)}<h2 class="titulo">Memória de cálculo — ISS Construção Civil</h2>${identDoc(p)}${anexos}${resumo}${assinaturaDoc(p)}</div>`;
+}
+function textoDecisaoCub(p, res) {
+  const demol = res.demolicao, dec = res.decadencia;
+  const obra = demol ? "demolição (subitem 7.04 da lista de serviços)" : "construção civil (subitem 7.02 da lista de serviços)";
+  const rel = [`Trata-se de processo de apuração do Imposto Sobre Serviços de Qualquer Natureza – ISSQN incidente sobre serviços de ${obra} realizados no imóvel situado em ${esc(p.endereco || "—")}, CCI ${esc(p.cci || "—")}, de interesse de ${esc(p.requerente || "—")}, CPF/CNPJ ${esc(p.documento || "—")}, com área ${demol ? "demolida" : "construída"} de ${fmtNum(res.area)} m², para fins de expedição do Habite-se.`];
+  const fund = [`O ISSQN incidente sobre os serviços de ${demol ? "demolição" : "construção civil"} é devido ao Município de Araguari, local ${demol ? "da demolição" : "da obra"} (art. 17, III, IV e V, do Código Tributário Municipal – CTM, Lei Complementar nº 203/2022), cabendo ao tomador dos serviços, dono da obra, o seu recolhimento, na condição de substituto tributário (art. 21, XVIII, do CTM). O fato gerador ocorre com a conclusão ${demol ? "da demolição" : "da obra"}.`];
+  if (res.apuracao === "cub") {
+    if (res.comMaoDeObra) {
+      const tipos = [p.usaPropria && "empregados com carteira registrados no eSocial vinculado ao CNO da obra", p.usaTerceiros && "notas fiscais de serviços dos subitens 7.02 e 7.05 emitidas para a obra"].filter(Boolean).join(" e ");
+      rel.push(`O requerente não apresentou documentos que comprovem o preço dos serviços e apresentou, para dedução, ${tipos}, totalizando ${fmtBRL(res.deducoes + res.glosado)}, dos quais ${fmtBRL(res.deducoes)} foram aceitos${res.glosado ? ` e ${fmtBRL(res.glosado)} foram glosados, conforme memória de cálculo anexa` : ""}.`);
+    } else if (!res.decaido) rel.push("O requerente não apresentou documentos que comprovem o preço dos serviços nem documentos para dedução.");
+    if (!res.decaido) {
+      const valor = res.unidades
+        ? `por unidade (${esc(descreverUnidades(res))}), totalizando ${fmtNum(res.areaTributada)} m² lançados e ${fmtBRL(res.valorImovel)}`
+        : `pela área construída (${fmtNum(res.area)} m²) e pelo projeto-padrão ${esc(nomePadrao(res.padrao))} (${fmtBRL(res.valorM2)}/m²), resultando em ${fmtBRL(res.valorImovel)}`;
+      fund.push(`Não havendo documentos que permitam apurar o preço dos serviços, a base de cálculo foi estimada pelo Custo Unitário Básico – CUB/m² divulgado pelo SINDUSCON-MG (art. 32, § 8º, II, do CTM), pelo valor total do projeto-padrão enquadrado conforme a ABNT NBR 12721, versão sem desoneração, de ${esc(mesExtenso(res.cubMes))}, ${res.cubMesAuto ? "mês de conclusão da obra" : "mês mais recente a que se pode atribuir a conclusão da obra"}, ${valor}.`);
+      fund.push("O CUB/m² é aplicado integralmente, sem dedução de materiais adquiridos de terceiros e aplicados na obra (Lei Complementar nº 116/2003, lista de serviços, subitem 7.02; STJ, REsp 1.916.376/RS).");
+      if (res.comMaoDeObra) {
+        const partes = [p.usaPropria && "a mão de obra de empregados com carteira registrados no eSocial vinculado ao CNO da obra, uma vez que a relação de emprego não constitui prestação de serviço sujeita ao imposto (art. 2º, II, da Lei Complementar nº 116/2003)",
+          p.usaTerceiros && "os serviços dos subitens 7.02 e 7.05 já tributados, constantes de notas fiscais emitidas para a obra"].filter(Boolean);
+        fund.push(`Foram deduzidos da base de cálculo apenas os valores comprovados por documento: ${partes.join("; e ")}.`);
+        if (res.glosado) fund.push(`Foram glosados ${fmtBRL(res.glosado)} por não atenderem aos requisitos, conforme motivos discriminados na memória de cálculo.`);
+      } else fund.push("Ausentes documentos de dedução, a base de cálculo é o valor total estimado pelo CUB/m².");
+    }
+  } else if (res.apuracao === "preco") {
+    rel.push(`O requerente apresentou contrato ou notas fiscais com o preço dos serviços, no valor de ${fmtBRL(res.preco)}.`);
+    fund.push(`Havendo comprovação do preço dos serviços, a base de cálculo é esse preço (art. 7º da Lei Complementar nº 116/2003)${res.materiaisPrestador ? `, deduzidos ${fmtBRL(res.materiaisPrestador)} de materiais produzidos pelo próprio prestador fora do local da obra e vendidos por ele com destaque do ICMS (Lei Complementar nº 116/2003, lista de serviços, subitem 7.02; STJ, REsp 1.916.376/RS)` : ""}. Materiais adquiridos de terceiros e aplicados na obra não são deduzidos.`);
+  } else if (res.apuracao === "arbitramento") {
+    rel.push("O requerente não comprovou o preço do serviço de demolição.");
+    fund.push(`Não tendo sido comprovado o preço do serviço, a base de cálculo foi arbitrada pelo preço corrente no mercado de Araguari (art. 33, I, do CTM), em ${fmtBRL(res.valorArbitrado)}${(p.arbitramentoDesc || "").trim() ? `, considerando ${esc(p.arbitramentoDesc.trim().replace(/[.\s]+$/, ""))}` : ""}.`);
+  } else {
+    rel.push(`O requerente comprovou o preço do serviço de demolição: ${fmtBRL(res.preco)} em dinheiro${res.materiaisDesmonte ? ` e ${fmtBRL(res.materiaisDesmonte)} em materiais do desmonte recebidos pelo prestador` : ""}.`);
+    fund.push(`Tratando-se de serviço de demolição, a base de cálculo é o preço do serviço, incluído o que o prestador recebeu em dinheiro ou em materiais provenientes do desmonte (art. 32, § 8º, V, do CTM), totalizando ${fmtBRL(res.valorImovel)}.`);
+  }
+  if (!res.decaido) fund.push(`Aplica-se a alíquota de ${fmtPct(res.aliquota)} (Anexo I do CTM) sobre a base de cálculo de ${fmtBRL(res.base)}.`);
+  if (dec.analisada) {
+    rel.push(`Conforme ${esc(textoProvas(p))}, ${res.decParcial ? "a parte antiga da obra" : "a obra"} foi concluída ${conclusaoTexto(dec)}.`);
+    if (res.decaido) fund.push(`Contudo, conforme parecer de decadência anexo, o prazo para a constituição do crédito tributário, contado nos termos do art. 439, I, do CTM (art. 173, I, do Código Tributário Nacional), encerrou-se em ${dataBR(dec.limite)}, estando extinto pela decadência o direito de lançar o ISSQN desta obra (art. 156, V, do CTN).`);
+    else if (res.decaidoParcial) fund.push(`Conforme parecer de decadência anexo, apenas a área de ${fmtNum(res.areaDecaida)} m², comprovadamente concluída ${conclusaoTexto(dec)}, foi alcançada pela decadência (art. 439, I, do CTM), sendo lançada somente a área restante, de ${fmtNum(res.areaTributada)} m².`);
+    else fund.push(`Conforme parecer de decadência anexo, não se operou a decadência, uma vez que o prazo para a constituição do crédito tributário encerra-se somente em ${dataBR(dec.limite)}.`);
+  } else if (fimDaObra(p)) rel.push(`${demol ? "A demolição" : "A obra"} foi concluída ${p.fimObraSoAno ? `no ano de ${esc(fimDaObra(p))}` : `em ${dataBR(p.fimObra)}`}.`);
+  if ((p.obs || "").trim()) fund.push(esc(p.obs.trim()));
+  const recolher = "devendo o requerente, na condição de substituto tributário (art. 21, XVIII, do CTM), efetuar o recolhimento do imposto para fins de expedição do Habite-se";
+  const disp = res.decaido
+    ? "Diante do exposto, reconhece-se a decadência do direito de a Fazenda Pública Municipal constituir o crédito tributário de ISSQN relativo à obra em questão, nos termos do art. 156, V, do CTN, c/c o art. 439, I, do CTM, nada sendo devido a título de ISSQN e não havendo óbice, quanto ao imposto, à expedição do Habite-se."
+    : res.iss > 0
+    ? `Diante do exposto, ${res.decaidoParcial ? `reconhecida a decadência quanto à área de ${fmtNum(res.areaDecaida)} m², ` : ""}apura-se o ISSQN devido no valor de <b>${fmtBRL(res.iss)}</b> (${extensoReais(res.iss)}), calculado sobre a base de cálculo de ${fmtBRL(res.base)}, conforme memória de cálculo anexa, ${recolher}.`
+    : `Diante do exposto, considerando que as deduções comprovadas absorvem integralmente o valor apurado, não há ISSQN a recolher, conforme memória de cálculo anexa, nada obstando, quanto ao imposto, a expedição do Habite-se.`;
+  return `<h3>I – Relatório</h3>${rel.map(t => `<p>${t}</p>`).join("")}
+    <h3>II – Fundamentação</h3>${fund.map(t => `<p>${t}</p>`).join("")}
+    <h3>III – Decisão</h3><p>${disp}</p>`;
+}
+function textoParecerCub(p, res) {
+  const dec = res.decadencia, demol = res.demolicao;
+  const obra = demol ? "demolição" : "construção civil";
+  const areaAntiga = r2((res.unidades || []).filter(u => u.antiga).reduce((a, u) => a + u.area, 0));
+  const rel = [`Trata-se de análise da decadência do direito de a Fazenda Pública Municipal constituir o crédito tributário do Imposto Sobre Serviços de Qualquer Natureza – ISSQN incidente sobre os serviços de ${obra} realizados no imóvel situado em ${esc(p.endereco || "—")}, CCI ${esc(p.cci || "—")}, de interesse de ${esc(p.requerente || "—")}, CPF/CNPJ ${esc(p.documento || "—")}, com área de ${fmtNum(res.area)} m², para fins de expedição do Habite-se.`,
+    `Conforme ${esc(textoProvas(p))}, ${res.decParcial ? `a parte antiga da obra${areaAntiga ? ` (${fmtNum(areaAntiga)} m²)` : ""}` : demol ? "a demolição" : "a obra"} foi concluída ${conclusaoTexto(dec)}.`];
+  const fund = ["Nos termos do art. 156, V, do Código Tributário Nacional, a decadência extingue o crédito tributário.",
+    `Nos termos do art. 439, I, do Código Tributário Municipal (Lei Complementar nº 203/2022), em consonância com o art. 173, I, do CTN, o direito de a Fazenda Pública constituir o crédito tributário extingue-se após 5 (cinco) anos, contados do primeiro dia do exercício seguinte àquele em que o lançamento poderia ter sido efetuado. Sendo o fato gerador a conclusão ${demol ? "da demolição" : "da obra"}, ocorrida ${dec.soAno ? `no ano de ${conclusaoBR(dec)}` : `em ${dataBR(dec.fg)}`}, o prazo decadencial teve início em ${dataBR(dec.inicio)} e ${dec.decaido ? "encerrou-se" : "encerrar-se-á"} em ${dataBR(dec.limite)}.`,
+    "A prova da data de conclusão cabe ao contribuinte. Valem como prova os documentos que o Município consegue conferir — o cadastro imobiliário, com a área e o ano em que foi incluída, e a imagem aérea ou de satélite datada —, servindo as contas de consumo e o laudo com ART ou RRT apenas como complemento."];
+  if (res.decParcial && dec.decaido)
+    fund.push(`A prova apresentada abrange apenas parte da área. Assim, somente a área comprovadamente antiga (${fmtNum(res.areaDecaida)} m²) é alcançada pela decadência; a área restante (${fmtNum(res.areaTributada)} m²), sem prova da data de conclusão, deve ser lançada com o CUB/m² de ${esc(mesExtenso(res.cubMes) || "—")}, mês mais recente a que se pode atribuir a sua conclusão.`);
+  fund.push(dec.decaido
+    ? `Assim, na data de referência do lançamento (${dataBR(dec.referencia)}), já havia transcorrido o prazo decadencial${res.decParcial ? " quanto à área antiga" : `, de modo que ${res.issApurado ? `o crédito tributário apurado, no valor de ${fmtBRL(res.issApurado)}, conforme memória de cálculo anexa, encontra-se extinto` : "não há crédito tributário a constituir"}`}.`
+    : `Assim, na data de referência do lançamento (${dataBR(dec.referencia)}), ainda não havia transcorrido o prazo decadencial, sendo possível a constituição do crédito tributário.`);
+  const concl = res.decaido
+    ? "Diante do exposto, opina-se pelo <b>reconhecimento da decadência</b> do direito de constituir o crédito tributário de ISSQN relativo à referida obra, nada sendo devido a esse título e não havendo óbice, quanto ao imposto, à expedição do Habite-se."
+    : res.decaidoParcial
+    ? `Diante do exposto, opina-se pelo <b>reconhecimento parcial da decadência</b>, quanto à área de ${fmtNum(res.areaDecaida)} m², sendo devido o ISSQN de ${fmtBRL(res.iss)} (${extensoReais(res.iss)}) sobre a área restante, conforme memória de cálculo anexa.`
+    : `Diante do exposto, opina-se pelo <b>não reconhecimento da decadência</b>, sendo devido o ISSQN no valor de ${fmtBRL(res.iss)} (${extensoReais(res.iss)}), conforme memória de cálculo anexa.`;
+  return `<h3>I – Relatório</h3>${rel.map(t => `<p>${t}</p>`).join("")}
+    <h3>II – Fundamentação</h3>${fund.map(t => `<p>${t}</p>`).join("")}
+    <h3>III – Conclusão</h3><p>${concl}</p><p>É o parecer, s.m.j.</p>`;
+}
 function textoProvas(p) {
   const l = (p.decProvas || []).map(t => t.charAt(0).toLowerCase() + t.slice(1));
   let t = l.length ? (l.length > 1 ? l.slice(0, -1).join(", ") + " e " + l[l.length - 1] : l[0]) : "os documentos apresentados";
@@ -2138,16 +2815,22 @@ function infoDecadencia(res) {
     Prazo final: <b>${dataBR(dec.limite)}</b> · Referência do lançamento: <b>${dataBR(dec.referencia)}</b><br>${resumoDecadencia(dec)}` +
     (dec.soAno && dec.fundamento === "150" ? `<br>Sem a data exata, o prazo do art. 150, § 4º, é contado de 31/12/${dec.fg.slice(0, 4)}, último dia do ano da conclusão.` : "") + `</div>`;
 }
-function tabelaDecadenciaDoc(dec) {
+function tabelaDecadenciaDoc(dec, res) {
   if (!dec.analisada || dec.erros.length) return "";
   const L = (a, b) => `<tr><td>${a}</td><td class="num">${b}</td></tr>`;
+  if (res && res.decaidoParcial) return `<h3>Decadência</h3><table class="resumo-doc">
+    ${L("Fundamento", "Art. 439, I, CTM (art. 173, I, CTN)")}
+    ${L("Conclusão da área antiga (fato gerador)", dec.soAno ? `ano de ${conclusaoBR(dec)}` : conclusaoBR(dec))}${L("Início da contagem do prazo", dataBR(dec.inicio))}
+    ${L("Prazo final para o lançamento", dataBR(dec.limite))}${L("Data de referência do lançamento", dataBR(dec.referencia))}
+    ${L("Situação", `Decadência só da área antiga (${fmtNum(res.areaDecaida)} m²)`)}</table>`;
   return `<h3>Decadência</h3><table class="resumo-doc">
-    ${L("Fundamento", dec.fundamento === "150" ? "Art. 150, § 4º, CTN" : "Art. 173, I, CTN")}
+    ${L("Fundamento", dec.ctm ? "Art. 439, I, CTM (art. 173, I, CTN)" : dec.fundamento === "150" ? "Art. 150, § 4º, CTN" : "Art. 173, I, CTN")}
     ${L("Conclusão da obra (fato gerador)", dec.soAno ? `ano de ${conclusaoBR(dec)}` : conclusaoBR(dec))}${L("Início da contagem do prazo", dataBR(dec.inicio))}
     ${L("Prazo final para o lançamento", dataBR(dec.limite))}${L("Data de referência do lançamento", dataBR(dec.referencia))}
     ${L("Situação", dec.decaido ? "Decadência reconhecida" : "Não decaído")}</table>`;
 }
 function textoParecerPadrao(p, res) {
+  if (res.regra === "cub") return textoParecerCub(p, res);
   const dec = res.decadencia;
   const obra = res.demolicao ? "demolição" : "construção civil";
   const rel = [`Trata-se de análise da decadência do direito de a Fazenda Pública Municipal constituir o crédito tributário do Imposto Sobre Serviços de Qualquer Natureza – ISS incidente sobre os serviços de ${obra} realizados no imóvel situado em ${esc(p.endereco || "—")}, CCI ${esc(p.cci || "—")}, de interesse de ${esc(p.requerente || "—")}, CPF/CNPJ ${esc(p.documento || "—")}, com área de ${fmtNum(res.area)} m², para fins de expedição do Habite-se.`,
@@ -2169,7 +2852,8 @@ function textoParecerPadrao(p, res) {
 }
 function assinaturaResultado(res) {
   const d = res.decadencia || {};
-  return [res.ano, res.valorImovel, res.deducoes, res.base, res.aliquota, res.iss, d.decaido, d.limite].join("|");
+  return [res.ano, res.valorImovel, res.deducoes, res.base, res.aliquota, res.iss, d.decaido, d.limite,
+    ...(res.regra === "cub" ? [res.regra, res.apuracao, res.cubMes, res.padrao, res.areaDecaida] : [])].join("|");
 }
 const NOMES_DOC = { memoria: "Memória de cálculo", decisao: "Decisão", parecer: "Parecer de decadência", leitura: "Relatório de leitura" };
 const EDITAVEIS = { decisao: "decisaoEditada", parecer: "parecerEditado" };
@@ -2205,7 +2889,7 @@ function atualizarDerivados() {
   const di = document.getElementById("infoDecadencia"); if (di) di.innerHTML = infoDecadencia(res);
   (p.unidades || []).forEach((_, i) => {
     const td = document.querySelector(`[data-unid="${i}"]`), u = (res.unidades || []).find(x => x.indice === i);
-    if (td) td.innerHTML = u ? `${fmtBRL(u.valorM2)}/m² · ${esc(u.categoriaNome)}<br><b>${fmtBRL(u.valor)}</b>` : "—";
+    if (td) td.innerHTML = res.regra === "cub" ? celulaUnidadeCub(u) : u ? `${fmtBRL(u.valorM2)}/m² · ${esc(u.categoriaNome)}<br><b>${fmtBRL(u.valor)}</b>` : "—";
   });
   const at = document.getElementById("areaTotalUnid"); if (at) at.value = fmtNum(res.area);
   p.propria.forEach((l, i) => { const td = document.querySelector(`[data-total-propria="${i}"]`); if (td) td.textContent = fmtBRL(totalLinhaPropria(l)); });
@@ -2221,14 +2905,110 @@ function tocar(p) { p.atualizadoEm = Date.now(); salvar(); }
 function vistaTabela() {
   const anos = Object.keys(db.config.tabela).sort((a, b) => b - a);
   const cel = (ano, k) => `<td><input type="text" data-tab="${ano}" data-k="${k}" data-num value="${fmtNum(db.config.tabela[ano][k])}" style="text-align:right;min-width:80px"></td>`;
-  return `<div class="card"><h2>Tabela de valores do m² (custo de mão de obra na construção civil)</h2>
-    <p class="muted" style="margin-top:0">Usa-se a linha do ano do processo (ex.: processo 6184/2025 → 2025). Processos já concluídos mantêm os valores do momento da conclusão.</p>
+  return `<div class="card"><h2>Tabela de valores do m² (custo de mão de obra na construção civil) — cálculos até 31/12/2026</h2>
+    <p class="muted" style="margin-top:0">Regra antiga (Decreto nº 77/2020), usada nos processos com data do cálculo até 31/12/2026. A partir de 01/01/2027, o cálculo usa o <b>CUB/m²</b> (aba “CUB/m²”). Usa-se a linha do ano do processo (ex.: processo 6184/2025 → 2025). Processos já concluídos mantêm os valores do momento da conclusão.</p>
     <div class="rolagem"><table class="dados"><thead><tr><th>Ano</th>${CATEGORIAS.map(c => `<th>${c.nome}</th>`).join("")}<th>Alíquota (%)</th><th>Alíquota demolição (%)</th><th>BC demolição (%)</th><th></th></tr></thead>
     <tbody>${anos.map(a => `<tr><td><b>${a}</b></td>${CATEGORIAS.map(c => cel(a, c.id)).join("")}${cel(a, "aliquota")}${cel(a, "aliqDemolicao")}${cel(a, "percBCDemolicao")}
       <td><button class="btn peq perigo" data-acao="remAno" data-ano="${a}">✕</button></td></tr>`).join("")}</tbody></table></div>
     <div class="acoes" style="margin-top:12px"><button class="btn pri" data-acao="addAno">+ Adicionar ano (aplicar variação %)</button>
     <button class="btn" data-acao="restaurarTabela">Restaurar tabela original</button></div></div>`;
 }
+// ---------- CUB/m² do SINDUSCON-MG (regra do CTM, a partir de 2027) ----------
+let cubEditando = null, cubImportados = [];
+function vistaCub() {
+  const meses = Object.keys(db.config.cub || {}).sort().reverse();
+  const n = l => PADROES_CUB.filter(c => Number((l.valores || {})[c.id]) > 0).length;
+  const linhas = meses.map(m => { const l = db.config.cub[m];
+    return `<tr class="${cubEditando === m ? "sel" : ""}"><td><b>${esc(mesBR(m))}</b></td><td>${esc(l.origem || "")}</td>
+      <td class="num">${l.valores && l.valores["R1-N"] ? fmtBRL(l.valores["R1-N"]) : "—"}</td><td class="num">${l.valores && l.valores["R8-N"] ? fmtBRL(l.valores["R8-N"]) : "—"}</td>
+      <td class="num">${n(l)} de ${PADROES_CUB.length}</td>
+      <td class="acoes"><button class="btn peq" data-acao="cubEditar" data-mes="${m}">${cubEditando === m ? "Fechar" : "Ver / editar"}</button>
+      <button class="btn peq perigo" data-acao="cubExcluir" data-mes="${m}">Excluir</button></td></tr>`; }).join("");
+  return `<div class="card"><h2>CUB/m² do SINDUSCON-MG — cálculos a partir de 01/01/2027</h2>
+    <p style="margin-top:0">O ISS da construção sem documentos que comprovem o preço é calculado pelo <b>CUB/m² total do projeto-padrão, versão sem desoneração, do mês de conclusão da obra</b> (CTM, art. 32, § 8º, II). Processos concluídos guardam os valores do mês usado.</p>
+    <div class="aviso info"><b>Todo mês:</b> baixe a tabela do CUB/m² do mês no site do SINDUSCON-MG (<b>sinduscon-mg.org.br</b>, seção CUB/m²; o arquivo costuma se chamar <code>tabela_cub_&lt;mês&gt;_&lt;ano&gt;.pdf</code> e sai no início do mês seguinte) e importe o PDF aqui. O assistente lê os valores sem internet, mostra para conferência e só grava depois de confirmado. Também é possível digitar os valores.</div>
+    <div class="acoes"><button class="btn pri" data-acao="cubImportar">Importar tabela do SINDUSCON-MG (PDF)…</button>
+    <button class="btn" data-acao="cubNovoMes">+ Digitar os valores de um mês</button></div></div>
+    ${cubImportados.map((x, i) => cardImportacaoCub(x, i)).join("")}
+    ${cubEditando && db.config.cub[cubEditando] ? cardEdicaoCub(cubEditando) : ""}
+    <div class="card"><h2>Meses cadastrados</h2>
+    ${meses.length ? `<div class="rolagem"><table class="dados"><thead><tr><th>Mês</th><th>Origem</th><th class="num">R1-N</th><th class="num">R8-N</th><th class="num">Projetos com valor</th><th></th></tr></thead><tbody>${linhas}</tbody></table></div>`
+      : `<p class="muted">Nenhum mês cadastrado.</p>`}</div>`;
+}
+function gradeCub(valores, attr) {
+  return `<div class="grade" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">${PADROES_CUB.map(c => `<label class="campo"><span>${esc(c.id)} – ${esc(c.nome)}</span>
+    <input type="text" ${attr} data-k="${c.id}" data-num inputmode="decimal" value="${valores && Number(valores[c.id]) > 0 ? fmtNum(valores[c.id]) : ""}" style="text-align:right"></label>`).join("")}</div>`;
+}
+function cardEdicaoCub(m) {
+  const l = db.config.cub[m];
+  return `<div class="card"><h2>CUB/m² de ${esc(mesExtenso(m))} (R$/m², sem desoneração)</h2>
+    <p class="muted" style="margin-top:0">${esc(l.origem || "")}. As alterações são gravadas ao digitar e valem para os processos em aberto.</p>
+    ${gradeCub(l.valores, `data-cubmes="${m}"`)}</div>`;
+}
+function cardImportacaoCub(x, i) {
+  const existe = x.mes && db.config.cub[x.mes];
+  const difs = existe ? PADROES_CUB.filter(c => Number(x.valores[c.id]) > 0 && Number(existe.valores[c.id]) > 0 && r2(x.valores[c.id]) !== r2(existe.valores[c.id])).map(c => c.id) : [];
+  const faltam = PADROES_CUB.filter(c => !(Number(x.valores[c.id]) > 0)).map(c => c.id);
+  return `<div class="card" style="border-left:4px solid #e0a020"><h2>Conferir antes de gravar: “${esc(x.arquivo)}”</h2>
+    ${x.erro ? `<div class="aviso err">${esc(x.erro)}</div>` : ""}
+    <div class="grade"><label class="campo"><span class="req">Mês de referência ${x.origemMes ? `(lido do ${esc(x.origemMes)})` : "(não encontrado: informe)"}</span>
+      <input type="month" data-cubimp="${i}" data-k="mes" value="${esc(x.mes || "")}"></label></div>
+    ${existe ? `<div class="aviso warn">${esc(mesBR(x.mes))} já está cadastrado${difs.length ? `; mudam os valores de ${esc(difs.join(", "))}` : " com os mesmos valores"}. Gravar substitui o mês.</div>` : ""}
+    ${x.avisos.length ? `<div class="aviso warn"><ul class="alertas">${x.avisos.map(a => `<li>${esc(a)}</li>`).join("")}</ul></div>` : ""}
+    ${faltam.length ? `<div class="aviso ${faltam.length === PADROES_CUB.length ? "err" : "warn"}">${faltam.length === PADROES_CUB.length ? "Não consegui ler os valores deste arquivo." : `Não encontrei: ${esc(faltam.join(", "))}.`} Digite ${faltam.length === PADROES_CUB.length ? "os valores" : "os que faltam"} conferindo com o PDF.</div>`
+      : `<div class="aviso ok">Todos os ${PADROES_CUB.length} projetos-padrão foram lidos. Confira com o PDF antes de gravar.</div>`}
+    ${gradeCub(x.valores, `data-cubimp="${i}"`)}
+    <div class="acoes" style="margin-top:12px"><button class="btn ok" data-acao="cubGravarImportado" data-i="${i}">Conferido — gravar ${x.mes ? esc(mesBR(x.mes)) : "mês"}</button>
+    <button class="btn perigo" data-acao="cubDescartar" data-i="${i}">Descartar</button></div></div>`;
+}
+// Lê os PDFs escolhidos (pdf.js embutido, sem internet) e deixa os valores para conferência.
+async function importarCub(files) {
+  for (const f of files) {
+    let x;
+    try {
+      const { paginas } = await lerPDF(await f.arrayBuffer(), { ocr: db.config.ocrPdf !== false });
+      x = { arquivo: f.name, ...lerTabelaCub(paginas.join("\n"), f.name) };
+    } catch (e) { x = { arquivo: f.name, mes: "", origemMes: "", valores: {}, faltando: PADROES_CUB.map(c => c.id), avisos: [], erro: "Não foi possível ler o PDF: " + e.message }; }
+    cubImportados.push(x);
+  }
+  ir("cub");
+}
+function mesDigitado(v) {
+  const m = /^\s*(\d{4})-(\d{1,2})\s*$/.exec(v || "") || /^\s*(\d{1,2})\s*\/\s*(\d{4})\s*$/.exec(v || "");
+  if (!m) return "";
+  const [ano, mes] = m[1].length === 4 ? [m[1], m[2]] : [m[2], m[1]];
+  return Number(mes) >= 1 && Number(mes) <= 12 ? `${ano}-${String(mes).padStart(2, "0")}` : "";
+}
+const acoesCub = {
+  cubImportar() { document.getElementById("arquivoCub").click(); },
+  cubNovoMes() {
+    const v = prompt("Mês do CUB/m² (ex.: 11/2026):", "");
+    if (v === null) return;
+    const m = mesDigitado(v);
+    if (!m) return toast("Mês inválido. Use MM/AAAA, por exemplo 11/2026.");
+    if (!db.config.cub[m]) { db.config.cub[m] = { origem: `Digitado em ${new Date().toLocaleDateString("pt-BR")}`, valores: {} }; salvar(true); }
+    cubEditando = m; render();
+  },
+  cubEditar(el) { cubEditando = cubEditando === el.dataset.mes ? null : el.dataset.mes; render(); },
+  cubExcluir(el) {
+    const m = el.dataset.mes;
+    if (!confirm(`Excluir o CUB/m² de ${mesBR(m)}? Processos em aberto desse mês ficam sem valor (os concluídos guardam o valor usado).`)) return;
+    delete db.config.cub[m]; if (cubEditando === m) cubEditando = null; salvar(true); render();
+  },
+  cubDescartar(el) { cubImportados.splice(Number(el.dataset.i), 1); render(); },
+  cubGravarImportado(el) {
+    const x = cubImportados[Number(el.dataset.i)];
+    if (!/^\d{4}-\d{2}$/.test(x.mes || "")) return toast("Informe o mês de referência.");
+    const valores = Object.fromEntries(PADROES_CUB.filter(c => Number(x.valores[c.id]) > 0).map(c => [c.id, r2(x.valores[c.id])]));
+    const faltam = PADROES_CUB.length - Object.keys(valores).length;
+    if (!Object.keys(valores).length) return toast("Nenhum valor para gravar.");
+    if (faltam && !confirm(`Faltam ${faltam} projeto(s)-padrão. Gravar mesmo assim?`)) return;
+    if (db.config.cub[x.mes] && !confirm(`Substituir o CUB/m² de ${mesBR(x.mes)} já cadastrado?`)) return;
+    db.config.cub[x.mes] = { origem: `Importado de “${x.arquivo}” em ${new Date().toLocaleDateString("pt-BR")}`, valores };
+    cubImportados.splice(Number(el.dataset.i), 1); salvar(true); render(); toast(`CUB/m² de ${mesBR(x.mes)} gravado.`);
+  }
+};
+
 // ---------- Configurações ----------
 function vistaConfig() {
   const c = db.config;
@@ -2436,7 +3216,7 @@ const acoes = {
   abrir(el) { abaDoc = "memoria"; ir("editor", el.dataset.id); },
   duplicar(el) {
     const o = db.processos[el.dataset.id]; const p = structuredClone(o);
-    Object.assign(p, { id: uid(), status: "rascunho", criadoEm: Date.now(), atualizadoEm: Date.now(), processo: o.processo + " (cópia)", concluidoEm: null, linhaCongelada: null, fiscalCongelado: null, decisaoEditada: null, parecerEditado: null, leitura: null });
+    Object.assign(p, { id: uid(), status: "rascunho", criadoEm: Date.now(), atualizadoEm: Date.now(), processo: o.processo + " (cópia)", concluidoEm: null, linhaCongelada: null, cubCongelado: null, fiscalCongelado: null, decisaoEditada: null, parecerEditado: null, leitura: null });
     db.processos[p.id] = p; salvar(true); render(); toast("Processo duplicado.");
   },
   async excluir(el) {
@@ -2472,19 +3252,19 @@ const acoes = {
   addLinha(el) {
     const p = proc();
     if (el.dataset.l === "propria") p.propria.push({ competencia: "", nome: "", tipo: "folha", salario: "", inss: "", fgts: "", aceita: true, motivo: "" });
-    else if (el.dataset.l === "unidades") p.unidades.push({ rotulo: "", area: "", categoria: "auto" });
+    else if (el.dataset.l === "unidades") p.unidades.push({ rotulo: "", area: "", categoria: "auto", padrao: "" });
     else p.terceiros.push({ data: "", nf: "", codMob: "", razao: "", valor: "", aceita: true, motivo: "" });
     tocar(p); render();
   },
   dividirUnidades() {
     const p = proc();
-    p.unidades = [{ rotulo: "Unidade 1", area: p.area || "", categoria: "auto" }, { rotulo: "Unidade 2", area: "", categoria: "auto" }];
+    p.unidades = [{ rotulo: "Unidade 1", area: p.area || "", categoria: "auto", padrao: "" }, { rotulo: "Unidade 2", area: "", categoria: "auto", padrao: "" }];
     tocar(p); render();
   },
   juntarUnidades() {
     const p = proc();
-    if (!confirm("Calcular como área única? A área passa a ser a soma das unidades, numa só faixa da tabela.")) return;
-    p.area = resultado(p).area; p.unidades = []; tocar(p); render();
+    if (!confirm(ehCub(p) ? "Calcular como área única? A área passa a ser a soma das unidades, com um só projeto-padrão." : "Calcular como área única? A área passa a ser a soma das unidades, numa só faixa da tabela.")) return;
+    p.area = resultado(p).area; p.unidades = []; if (p.decParcial) p.decParcial = false; tocar(p); render();
   },
   remLinha(el) { const p = proc(); p[el.dataset.l].splice(Number(el.dataset.i), 1); tocar(p); render(); },
   async concluir() {
@@ -2495,7 +3275,11 @@ const acoes = {
     const alertas = it.filter(i => i.tipo === "auto" && !i.ok && !i.bloqueia);
     const msg = [...man.map(i => "• Não conferido: " + i.texto), ...alertas.map(i => "• Alerta: " + i.texto)];
     if (msg.length && !confirm("Concluir mesmo assim?\n\n" + msg.join("\n"))) return;
-    p.linhaCongelada = structuredClone(db.config.tabela[res.ano]);
+    if (res.regra === "cub") {
+      const l = res.cubMes && db.config.cub[res.cubMes];
+      p.cubCongelado = l ? { mes: res.cubMes, ...structuredClone(l) } : { mes: res.cubMes || "", valores: {} };
+      p.linhaCongelada = null;
+    } else p.linhaCongelada = structuredClone(db.config.tabela[res.ano]);
     p.fiscalCongelado = structuredClone(fiscalDe(p));
     p.status = "concluido"; p.concluidoEm = Date.now(); tocar(p); salvar(true); render();
     if (temFS && await handleGet()) {
@@ -2506,7 +3290,7 @@ const acoes = {
   reabrir() {
     const p = proc();
     if (!confirm("Reabrir o processo para edição? Os valores passarão a seguir a tabela atual até nova conclusão.")) return;
-    p.status = "rascunho"; p.linhaCongelada = null; p.fiscalCongelado = null; tocar(p); render();
+    p.status = "rascunho"; p.linhaCongelada = null; p.cubCongelado = null; p.fiscalCongelado = null; tocar(p); render();
   },
   imprimir() { imprimir([abaDoc]); },
   imprimirAmbos() { imprimir(docsDisponiveis(proc())); },
@@ -2649,7 +3433,8 @@ document.addEventListener("click", e => {
   const aba = e.target.closest("[data-aba]");
   if (aba) { abaDoc = aba.dataset.aba; render(); document.getElementById("docs").scrollIntoView(); return; }
   const b = e.target.closest("[data-acao]");
-  if (b && !b.disabled && acoes[b.dataset.acao]) acoes[b.dataset.acao](b);
+  const acao = b && !b.disabled && (acoes[b.dataset.acao] || acoesCub[b.dataset.acao]);
+  if (acao) acao(b);
 });
 document.addEventListener("input", e => {
   const t = e.target;
@@ -2663,6 +3448,8 @@ document.addEventListener("input", e => {
   }
   if (t.dataset.cfg) { setPath(db.config, t.dataset.cfg, t.value); salvar(); if (vista === "editor") atualizarDerivados(); return; }
   if (t.dataset.tab) { db.config.tabela[t.dataset.tab][t.dataset.k] = parseNum(t.value); salvar(); return; }
+  if (t.dataset.cubmes) { const l = db.config.cub[t.dataset.cubmes]; const v = parseNum(t.value); if (v > 0) l.valores[t.dataset.k] = v; else delete l.valores[t.dataset.k]; salvar(); return; }
+  if (t.dataset.cubimp !== undefined) { const x = cubImportados[Number(t.dataset.cubimp)]; if (t.dataset.k === "mes") x.mes = t.value; else x.valores[t.dataset.k] = parseNum(t.value); return; }
   const p = proc(); if (!p) return;
   if (t.dataset.f && t.type !== "checkbox" && t.tagName !== "SELECT") {
     setPath(p, t.dataset.f, t.dataset.num !== undefined ? parseNum(t.value) : t.value);
@@ -2675,6 +3462,9 @@ document.addEventListener("input", e => {
 document.addEventListener("change", e => {
   const t = e.target;
   if (t.id === "arquivoBackup") { importarBackup([...t.files]); t.value = ""; return; }
+  if (t.id === "arquivoCub") { const fs = [...t.files]; t.value = ""; toast("Lendo a tabela do CUB…"); importarCub(fs); return; }
+  if (t.dataset.cubimp !== undefined && t.dataset.k === "mes") { render(); return; }
+  if (t.dataset.cubmes) { render(); return; }
   if (t.dataset.sel) { t.checked ? selecionados.add(t.dataset.sel) : selecionados.delete(t.dataset.sel); render(); return; }
   if (t.dataset.selTodos !== undefined) {
     document.querySelectorAll("[data-sel]").forEach(c => t.checked ? selecionados.add(c.dataset.sel) : selecionados.delete(c.dataset.sel));
@@ -2686,13 +3476,17 @@ document.addEventListener("change", e => {
   if (!p || vista !== "editor") return;
   if (t.dataset.radio) { p[t.dataset.radio] = t.value === "sim"; tocar(p); render(); return; }
   if (t.dataset.prova !== undefined) {
-    const prova = PROVAS_DECADENCIA[Number(t.dataset.prova)];
+    const lista = provasDaRegra(p), prova = lista[Number(t.dataset.prova)];
     p.decProvas = (p.decProvas || []).filter(x => x !== prova);
     if (t.checked) p.decProvas.push(prova);
-    p.decProvas.sort((a, b) => PROVAS_DECADENCIA.indexOf(a) - PROVAS_DECADENCIA.indexOf(b));
+    p.decProvas.sort((a, b) => lista.indexOf(a) - lista.indexOf(b));
     tocar(p); atualizarDerivados(); return;
   }
   if (t.dataset.f === "fiscalProprio" && t.checked && !(p.fiscal && p.fiscal.nome)) p.fiscal = structuredClone(db.config.fiscal);
+  // Decadência de só parte da área: a área antiga é marcada nas unidades (criadas aqui, se ainda não houver).
+  if (t.dataset.f === "decParcial" && t.checked && !(p.unidades || []).length)
+    p.unidades = [{ rotulo: "Área antiga (comprovada)", area: "", categoria: "auto", padrao: "", antiga: true }, { rotulo: "Área restante", area: p.area || "", categoria: "auto", padrao: "" }];
+  if (t.dataset.l && t.type === "checkbox") { p[t.dataset.l][Number(t.dataset.i)][t.dataset.c] = t.checked; tocar(p); render(); return; }
   if (t.dataset.f && (t.type === "checkbox" || t.tagName === "SELECT")) {
     setPath(p, t.dataset.f, t.type === "checkbox" ? t.checked : t.value); tocar(p); render(); return;
   }
@@ -2741,6 +3535,7 @@ async function importarBackup(files) {
     if (d.config && confirm("Importar também a tabela de valores e as configurações do backup?")) {
       db.config = Object.assign(structuredClone(CONFIG_PADRAO), d.config);
       if (!db.config.tabela) db.config.tabela = structuredClone(TABELA_PADRAO);
+      completarCub(db.config);
     }
     salvar(true); render(); toast(`Importado(s) ${n + nArq} processo(s).`);
   } catch (e) { toast("Não foi possível importar: " + e.message); }
@@ -3003,11 +3798,19 @@ function agruparArquivos(files) {
 function calculoDaLeitura(res, guias) {
   const narrativa = [], alertas = [];
   const add = (t, msg) => { narrativa.push({ t, msg, calc: true }); if (t === "alerta") alertas.push(msg); };
-  if (res.erros.length) res.erros.forEach(e => add("alerta", e));
+  if (res.regra === "cub") {
+    if (res.decaido) add("info", `Decadência de toda a obra: ISS a pagar de ${fmtBRL(0)}.`);
+    else if (res.erros.length) res.erros.forEach(e => add("alerta", e));
+    else if (res.apuracao === "cub" && res.area > 0) add("info", `Cálculo pelo CUB/m² de ${mesBR(res.cubMes)} (${res.cubMesAuto ? "mês da conclusão da obra" : "mês informado"}): ` +
+      (res.unidades ? `${descreverUnidades(res)}; total ${fmtBRL(res.valorImovel)}` : `${res.padrao} (${fmtBRL(res.valorM2)}/m²) × ${fmtNum(res.area)} m² = ${fmtBRL(res.valorImovel)}`) +
+      (res.deducoes ? `; deduções de ${fmtBRL(res.deducoes)}` : "") + `; alíquota ${fmtPct(res.aliquota)} → ISS de ${fmtBRL(res.issApurado)}.`);
+    else add("info", `Cálculo: base de cálculo de ${fmtBRL(res.base)} × ${fmtPct(res.aliquota)} → ISS de ${fmtBRL(res.issApurado)}.`);
+  }
+  else if (res.erros.length) res.erros.forEach(e => add("alerta", e));
   else if (res.area > 0) add("info", (res.unidades ? `Cálculo por unidade (tabela de ${res.ano}): ${descreverUnidades(res)}; total ${fmtBRL(res.valorImovel)}`
     : `Cálculo: tabela de ${res.ano}, faixa “${res.categoriaNome}” (${fmtBRL(res.valorM2)}/m²) × ${fmtNum(res.area)} m² = ${fmtBRL(res.valorImovel)}`) +
     (res.demolicao ? `; base reduzida a ${fmtPct(res.percBC)} = ${fmtBRL(res.base)}` : "") + `; alíquota ${fmtPct(res.aliquota)} → ISS de ${fmtBRL(res.issApurado)}` + (res.decaido ? `; com a decadência, ISS a pagar de ${fmtBRL(0)}.` : "."));
-  if (guias.length && !res.erros.length && res.area > 0) {
+  if (guias.length && (!res.erros.length || res.decaido) && res.area > 0) {
     // ISS de cada unidade (cálculo só pela área): para reconhecer guias emitidas por unidade.
     const unidIss = (res.unidades || []).map(u => ({ rotulo: u.rotulo, iss: r2(r2(u.valor * res.percBC / 100) * res.aliquota / 100) }));
     for (const c of compararGuiasComIss(guias, res.iss, unidIss)) add(c.t, c.msg);
@@ -3016,7 +3819,7 @@ function calculoDaLeitura(res, guias) {
 }
 const resumoCalculo = res => ({ sig: assinaturaResultado(res), area: res.area, iss: res.iss });
 // Mensagens do cálculo em leituras salvas antes da marcação (calc).
-const RE_MSG_CALCULO = /^Cálculo\b|ISS (?:total )?que deveria ser pago|corresponde ao ISS da unidade|Sem guia:|^Não há valores cadastrados na tabela|^Ano de referência não identificado/;
+const RE_MSG_CALCULO = /^Cálculo\b|ISS (?:total )?que deveria ser pago|corresponde ao ISS da unidade|Sem guia:|^Não há valores cadastrados na tabela|^Ano de referência não identificado|^Não há CUB\/m²|^O CUB\/m² de|^Informe (?:a conclusão|o projeto-padrão|o mês do CUB|se o preço|o preço|o valor arbitrado)|^Decadência de (?:toda|parte)/;
 // Refaz, no resumo da leitura, o cálculo e a comparação com as guias, com os dados atuais do processo.
 function refazerCalculoLeitura(p, res) {
   const l = p.leitura, doCalc = n => n.calc || RE_MSG_CALCULO.test(n.msg);
@@ -3050,7 +3853,7 @@ function lerCamposDaTela(p) {
 }
 function criarDeLeitura(an, pasta, forcado) {
   const p = novoProcesso();
-  for (const k of ["processo", "anoManual", "requerente", "documento", "cci", "endereco", "area", "unidades", "tipoObra", "categoria", "fimObra", "decAnalisar", "usaTerceiros", "terceiros"]) if (an.dados[k] !== undefined) p[k] = an.dados[k];
+  for (const k of ["processo", "anoManual", "requerente", "documento", "cci", "endereco", "area", "unidades", "tipoObra", "categoria", "padraoCub", "fimObra", "decAnalisar", "usaTerceiros", "terceiros"]) if (an.dados[k] !== undefined) p[k] = an.dados[k];
   p.temMaoDeObra = forcado ? null : (an.dados.temMaoDeObra === undefined ? null : an.dados.temMaoDeObra);
   const alertas = an.alertas.slice();
   const narrativa = an.narrativa.slice(0, -1), conclusao = an.narrativa[an.narrativa.length - 1];
